@@ -69,8 +69,8 @@ test_pipeline = [
 # 共有メモリを増やしたら num_workers=4, persistent_workers=True に戻すと速くなる
 train_dataloader = dict(
     batch_size=8,
-    num_workers=0,
-    persistent_workers=False,   # num_workers=0 のときは False にしないとエラーになる
+    num_workers=4,
+    persistent_workers=True,   # num_workers=0 のときは False にしないとエラーになる
     dataset=dict(
         _delete_=True,            # 標準設定の MultiImageMixDataset（Mosaic 用）を使わない
         type=dataset_type,
@@ -82,8 +82,8 @@ train_dataloader = dict(
         pipeline=train_pipeline))
 val_dataloader = dict(
     batch_size=8,
-    num_workers=0,
-    persistent_workers=False,
+    num_workers=4,
+    persistent_workers=True,
     dataset=dict(
         type=dataset_type,
         data_root=data_root,

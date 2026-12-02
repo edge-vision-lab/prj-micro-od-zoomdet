@@ -19,7 +19,7 @@ VisDrone の1行: x, y, w, h, score, category, truncation, occlusion
 使い方
     python tools/dataset_converters/visdrone2coco.py \
         data/VisDrone/VisDrone2019-DET-val \
-        data/VisDrone/VisDrone2019-DET-val/my_val.json
+        data_ann/VisDrone/VisDrone2019-DET-val/my_val.json
 """
 import argparse
 import json
