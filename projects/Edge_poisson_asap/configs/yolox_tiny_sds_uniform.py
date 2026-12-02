@@ -132,7 +132,7 @@ param_scheduler = [
     # その後、最後まで cos 型で最大値の 5% まで下げる。
     # T_max は「begin から数えて何エポックで最小値に届くか」（mmengine の数え方）なので、
     # 残りのエポック数と同じにすると、ちょうど最後のエポックで最小値に届く
-    dict(type='CosineAnnealingLR', eta_min=base_lr * 0.05,
+    dict(type='CosineAnnealingLR', eta_min_ratio=0.05,   # 下限 = auto-scale-lr で縮めた後の最大学習率 × 0.05（本家YOLOXの min_lr_ratio と同じ）
          begin=warmup_epochs, end=max_epochs, T_max=max_epochs - warmup_epochs,
          by_epoch=True, convert_to_iter_based=True),
 ]
