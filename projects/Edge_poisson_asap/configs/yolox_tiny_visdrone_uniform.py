@@ -3,9 +3,11 @@
 #
 # 実行（workspace/ で）:
 #   python tools/train.py projects/Edge_poisson_asap/configs/yolox_tiny_visdrone_uniform.py \
-#       --auto-scale-lr --work-dir work_dirs/yolox_tiny_visdrone_uniform
-#   --auto-scale-lr: 学習率の基準は「8GPU x 8枚 = 64枚」なので、実際のバッチの大きさに
-#                    合わせて学習率を自動で比例させる（1GPU x 8枚なら 1/8 になる）
+#       --work-dir work_dirs/yolox_tiny_visdrone_uniform
+#   学習率の自動比例（auto_scale_lr）はこの config 内で有効にしてあるので、
+#   --auto-scale-lr は付けなくてよい（付けても同じ結果になる）。
+#   学習率の基準は「8GPU x 8枚 = 64枚」なので、実際のバッチの大きさに
+#   合わせて学習率を自動で比例させる（1GPU x 8枚なら 1/8 になる）
 #
 # mmdet 標準の yolox_tiny_8xb8-300e_coco.py からの変更点
 #   - クラス数 80 -> 10（VisDrone）。COCO で学習済みの重みから開始する
@@ -102,7 +104,14 @@ test_evaluator = val_evaluator
 max_epochs = 50
 warmup_epochs = 3         # 最初に学習率を 0 から徐々に上げるエポック数
 val_interval = 10         # 何エポックごとに val で評価するか
-base_lr = 0.01            # 64枚のバッチでの値。--auto-scale-lr で実際のバッチに比例させる
+base_lr = 0.01            # 64枚のバッチでの値。下の auto_scale_lr で実際のバッチに比例させる
+
+# 学習率の自動比例を config 側で常に有効にする（コマンドの --auto-scale-lr と同じ働き）。
+#   enable: True にすると、学習開始時に optimizer の lr を
+#           「(GPU数 x train_dataloader.batch_size) / base_batch_size」倍する
+#   base_batch_size: base_lr を決めたときのバッチの大きさ（標準設定の 8GPU x 8枚 = 64）
+# この config を _base_ にして継承する config でも、そのまま有効になる
+auto_scale_lr = dict(enable=True, base_batch_size=64)
 
 train_cfg = dict(max_epochs=max_epochs, val_interval=val_interval)
 optim_wrapper = dict(optimizer=dict(lr=base_lr))
