@@ -48,6 +48,7 @@
 必要なもの:
   --warp-dir は make_deformed_dataset.py を --save-mesh 付きで実行して作ったデータ。
   npz に map_x, map_y が入っていない古いデータ（11/07 より前に作ったもの）では止まる。
+  12/2追記:古いデータ(VisDrone_poisson_asap)も、map_x, map_y を npz に追加することで使えるようにした。(_newは削除済み)
 
 実行例（projects/Edge_poisson_asap/ で）:
   PYTHONPATH=. python tools/draw_mislocalized.py \
