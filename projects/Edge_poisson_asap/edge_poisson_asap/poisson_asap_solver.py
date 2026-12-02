@@ -296,7 +296,7 @@ def deform_mesh(grid_shape, node_types, scale_expand=2.0, scale_shrink=0.5, w_ta
     元コードとの違い:
       - 固定(0)は外周のみ対応（外周以外に 0 があるとエラー）
       - 同じサイズ・重みなら行列の分解を使い回す
-      - 既定値は元コードのまま（scale_expand=1.5）。build_forward_map からは 2.0 を渡す
+      - 既定値は元コードのまま（scale_expand=2.0）。build_forward_map からは 2.0 を渡す
     """
     N, M = grid_shape
     solver = get_solver(N, M, w_target, w_asap)
