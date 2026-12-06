@@ -8,6 +8,16 @@
   - edge_nonuniform_resize : 画像だけを渡すと、make_expand_region.get_expand_region で
                         マップを作ってから nonuniform_resize を行う（実際に使う入口）
 
+【変更（3段階マップ対応）】
+  - get_expand_region にマップの作り方を渡すようにした（edge_nonuniform_resize の引数 edgemap_mode と
+    コマンドラインの --edgemap-mode）。get_expand_region へはキーワード引数 edgemap_mode として渡す。
+      "binary": 0/1 の2値マップ（以前と同じ）
+      "three" : 0(縮小) / 0.5(緩衝帯) / 1(拡大) の3段階マップ
+    選択肢の名前は EDGEMAP_MODES で決めている。get_expand_region 側の名前と合わせること
+    （bbox の --bbox-mode と区別しやすいよう、引数名を mode から edgemap-mode に変えた）
+  - overlay_region: 緩衝帯を黄色で重ねるようにした
+  - main の表示: 拡大・緩衝帯の割合を分けて出すようにした（mean だと 0.5 が半分として数えられるため）
+
 nonuniform_resize(..., name=名前, show_img=True) とすると、メッシュの可視化を
 poisson_asap_warp.DEBUG_DIR（debug_mesh/）に {名前}_mesh.png として保存する。
 
@@ -15,7 +25,7 @@ poisson_asap_warp.DEBUG_DIR（debug_mesh/）に {名前}_mesh.png として保�
 
 動作確認 / make_deformed_dataset.py のデバッグ用（projects/Edge_poisson_asap/ で実行）:
     python -m edge_poisson_asap.poisson_asap_image --image 画像 [画像 ...] \
-        [--scale-expand 2.0 --scale-shrink 0.5 --w-target 1.0 --w-asap 1.0 --thresh 0.5]
+        [--edgemap-mode binary --scale-expand 2.0 --scale-shrink 0.5 --w-target 1.0 --w-asap 1.0 --thresh 0.5]
   --image には画像ファイルかフォルダを1つ以上指定する（フォルダなら中の画像を名前順に --limit 枚）。
   変形の強さ（--scale-expand など）は make_deformed_dataset.py と同じ引数・同じ既定値にしてあるので、
   データセットを作る前に、使う設定での変形・メッシュ・裏返りを数枚で下見するのに使える。
@@ -33,6 +43,11 @@ import numpy as np
 from .make_expand_region import get_expand_region      # 利用者のマップ作成（元画像 -> 0/1）
 from .poisson_asap_warp import build_forward_map, compute_content_size, save_fold_overlay
 from .poisson_asap_remap import build_inverse_map
+
+# get_expand_region に渡すマップの作り方（--edgemap-mode の選択肢）
+#   "binary": 0/1 の2値、"three": 0/0.5/1 の3段階
+#   get_expand_region 側で使う名前と同じにしておくこと
+EDGEMAP_MODES = ("binary", "three")
 
 
 # ===========================================================================
@@ -71,7 +86,8 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
     """
     1枚の画像を非一様縮小する（手順2〜7をまとめて実行）。
     img       : 元画像 (H, W) または (H, W, C)
-    region_map: get_expand_region(img) の出力。img と同じ (H, W) の 0/1 マップ
+    region_map: get_expand_region(img, edgemap_mode=...) の出力。img と同じ (H, W) のマップ
+                （0:縮小, 0.5:緩衝帯, 1:拡大。2値の 0/1 でもよい）
     name      : 可視化画像のファイル名に使う名前（show_img=True のとき）
     show_img  : True のとき、メッシュの可視化を debug_mesh/{name}_mesh.png に保存する
     Returns:
@@ -92,16 +108,20 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
     return warped, fmap, (map_x, map_y)
 
 
-def edge_nonuniform_resize(img, box_size=(800, 800), **kwargs):
+def edge_nonuniform_resize(img, box_size=(800, 800), edgemap_mode="binary", **kwargs):
     """
     画像だけを渡して非一様縮小する入口。
-      1. get_expand_region(img) で元画像サイズの 0/1 マップを作る（make_expand_region.py）
+      1. get_expand_region(img, edgemap_mode=edgemap_mode) で元画像サイズのマップを作る（make_expand_region.py）
       2. nonuniform_resize でマップ -> 順写像 -> 逆写像 -> remap を行う
     img   : cv2.imread で読んだ元画像（BGR, uint8）
+    edgemap_mode: マップの作り方。"binary"（0/1, 既定。以前と同じ）か "three"（0/0.5/1）
+            （変更: 引数を追加。既定を "binary" にしたので、渡さない呼び出しは以前と同じ動き）
     kwargs: nonuniform_resize の引数（thresh, scale_expand, scale_shrink など）
     Returns: warped, fmap, (map_x, map_y), region_map
     """
-    region_map = get_expand_region(img)
+    if edgemap_mode not in EDGEMAP_MODES:
+        raise ValueError(f"edgemap_mode は {EDGEMAP_MODES} のどれかです（指定: {edgemap_mode}）")
+    region_map = get_expand_region(img, edgemap_mode=edgemap_mode)
     warped, fmap, maps = nonuniform_resize(img, region_map, box_size, **kwargs)
     return warped, fmap, maps, region_map
 
@@ -125,22 +145,29 @@ def collect_images(paths, limit):
 
 
 def overlay_region(img, region_map, alpha=0.4):
-    """マップの 1（拡大領域）を赤く重ねた画像（確認用）"""
+    """
+    マップの 1（拡大領域）を赤、0.5（緩衝帯）を黄色で重ねた画像（確認用）。
+    変更: 以前は astype(bool) で 0 以外をすべて赤にしていたが、それだと緩衝帯も
+          拡大と同じ赤になるので、値ごとに色を分けた。
+    """
     color = img.copy() if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-    red = np.zeros_like(color)
-    red[..., 2] = 255   # BGR の R
-    mask = region_map.astype(bool)
-    color[mask] = (alpha * red[mask] + (1 - alpha) * color[mask]).astype(np.uint8)
+    # (マップの値, BGR の色) の組ごとに重ねる
+    for value, bgr in ((1.0, (0, 0, 255)),       # 拡大: 赤
+                       (0.5, (0, 215, 255))):    # 緩衝帯: 黄
+        mask = region_map == value
+        paint = np.zeros_like(color)
+        paint[:] = bgr
+        color[mask] = (alpha * paint[mask] + (1 - alpha) * color[mask]).astype(np.uint8)
     return color
 
 
 def save_comparison(path, img, region_map, uniform, warped):
-    """元画像（拡大領域を赤で表示）、一様縮小、非一様縮小を横に並べて保存する"""
+    """元画像（拡大領域を赤、緩衝帯を黄で表示）、一様縮小、非一様縮小を横に並べて保存する"""
     import matplotlib
     matplotlib.use("Agg")   # 画面表示が使えない環境なのでファイルに保存する
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 3, figsize=(24, 5))
-    panels = [(overlay_region(img, region_map), "original + expand region (red)"),
+    panels = [(overlay_region(img, region_map), "original + expand (red) / buffer (yellow)"),
               (uniform, f"uniform {uniform.shape[1]}x{uniform.shape[0]}"),
               (warped, f"poisson+ASAP {warped.shape[1]}x{warped.shape[0]}")]
     for ax, (im, title) in zip(axes, panels):
@@ -164,6 +191,9 @@ def parse_args():
     parser.add_argument("--limit", type=int, default=3, help="フォルダから取り出す枚数（既定 3）")
     parser.add_argument("--box", type=int, nargs=2, default=[800, 800], metavar=("W", "H"),
                         help="縮小の枠（幅 高さ）。既定 800 800")
+    # --- マップの作り方（変更: 追加）---
+    parser.add_argument("--edgemap-mode", choices=EDGEMAP_MODES, default="binary",
+                        help="マップの作り方。binary: 0/1 の2値（既定）、three: 0/0.5/1 の3段階（緩衝帯あり）")
     # --- 変形の強さ（make_deformed_dataset.py と同じ引数・既定値）---
     parser.add_argument("--thresh", type=float, default=0.5,
                         help="マップ縮小時の閾値。面積平均した拡大領域の割合がこれ以上なら拡大")
@@ -190,7 +220,7 @@ def main():
                        scale_shrink=args.scale_shrink, w_target=args.w_target,
                        w_asap=args.w_asap)
     # どの設定で動かしているかを最初に出す（デバッグ用。make_deformed_dataset.py と見比べやすく）
-    print(f"変形の設定: box={box_size}, thresh={args.thresh}, "
+    print(f"変形の設定: box={box_size}, edgemap_mode={args.edgemap_mode}, thresh={args.thresh}, "
           f"scale_expand={args.scale_expand}, scale_shrink={args.scale_shrink}, "
           f"w_target={args.w_target}, w_asap={args.w_asap}")
 
@@ -207,7 +237,8 @@ def main():
 
         # --- マップ作成と非一様縮小（時間を分けて測る）---
         t0 = time.perf_counter()
-        region_map = get_expand_region(img,name,show_img=True)
+        # 変更: --edgemap-mode で指定したマップの作り方を渡す
+        region_map = get_expand_region(img, name, show_img=True, edgemap_mode=args.edgemap_mode)
         t1 = time.perf_counter()
         # show_img=True: メッシュの可視化を debug_mesh/{name}_mesh.png に保存（時間に含まれる）
         # warp_kwargs: コマンドラインで指定した変形の強さ（--scale-expand など）
@@ -218,8 +249,12 @@ def main():
         # 裏返りの領域を変形後画像に重ねた画像も保存する（debug_mesh/{name}_fold_overlay.png）
         #   メッシュ上の可視化（_mesh.png, _fold.png）は build_forward_map 側で保存済み
         save_fold_overlay(warped, fmap, name)
+        # 拡大・緩衝帯の割合（元画像のマップでの割合）
+        #   変更: 以前は region_map.mean() だったが、3段階では 0.5 が半分として数えられてしまうので値ごとに数える
+        expand_pct = np.mean(region_map == 1) * 100
+        buffer_pct = np.mean(region_map == 0.5) * 100
         print(f"[{name}] 元画像 {img.shape[1]}x{img.shape[0]} -> {warped.shape[1]}x{warped.shape[0]}, "
-              f"拡大領域 {region_map.mean() * 100:.1f}%, 裏返り={fmap.n_fold}, "
+              f"拡大領域 {expand_pct:.1f}%, 緩衝帯 {buffer_pct:.1f}%, 裏返り={fmap.n_fold}, "
               f"マップ作成 {t1 - t0:.2f}s, 非一様縮小 {t2 - t1:.2f}s（サイズの初回は分解を含む）")
 
         # --- 1枚目だけ: 変形しない設定の remap が一様縮小（cv2.resize）と一致するか ---

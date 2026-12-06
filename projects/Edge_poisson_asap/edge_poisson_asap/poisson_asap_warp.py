@@ -2,13 +2,13 @@
 ポアソン変形 + ASAP による非一様縮小の前処理（順写像と逆写像の作成まで）
 
 全体の流れ
-  1. get_expand_region(元画像) で、元画像サイズの 0/1 マップを得る（make_expand_region.py）
-       0 = 縮小領域, 1 = 拡大領域
+  1. get_expand_region(元画像, edgemap_mode=...) で、元画像サイズのマップを得る（make_expand_region.py）
+       0 = 縮小領域, 0.5 = 緩衝帯（mode が3段階のときだけ現れる）, 1 = 拡大領域
   2. 縮小後のサイズ（内容サイズ）を決める                       … このファイル
        枠 box_size（既定 800x800）に収まる最大サイズまで縦横比を保って縮小
-  3. マップを内容サイズへ縮小する（面積平均 -> 閾値で 0/1）       … このファイル
-  4. 元コードのノード種別（0:固定, 1:拡大, 2:縮小）に変換する     … このファイル
-       外周は固定(0)、マップ1 -> 拡大(1)、マップ0 -> 縮小(2)
+  3. マップを内容サイズへ縮小する（面積平均 -> 閾値で 0/0.5/1）   … このファイル
+  4. 元コードのノード種別（0:固定, 1:拡大, 2:縮小, 3:緩衝帯）に変換 … このファイル
+       外周は固定(0)、マップ1 -> 拡大(1)、マップ0 -> 縮小(2)、マップ0.5 -> 緩衝帯(3)
   5. 行列計算で各ノードの変形後の位置を求める（順写像）          … poisson_asap_solver.py
   6. 逆写像（出力の各画素が参照する元画像の座標）を作る          … poisson_asap_remap.py
        -> cv2.remap(元画像, map_x, map_y, ...) で非一様縮小した画像が得られる
@@ -40,6 +40,12 @@
           のようにファイルを直接実行すると import エラーになる。
 他のコード（tools/ など）からの使い方:
     from edge_poisson_asap.poisson_asap_warp import build_forward_map, build_inverse_map
+
+【変更（3段階マップ対応）】
+  - resize_region_map: 0/0.5/1 のマップを受け付けるようにした。2値のマップでは以前と同じ結果になる
+  - to_node_types    : マップ 0.5 を緩衝帯（BUFFER=3）に変換するようにした
+  - save_mesh_debug  : ノード種別の色を4色（緩衝帯=黄）にした
+  - make_dummy_region / run_and_visualize: 緩衝帯つきのダミーマップでも動作確認するようにした
 """
 import os
 import time
@@ -49,7 +55,7 @@ import cv2
 import numpy as np
 
 # 同じパッケージ（edge_poisson_asap/）内のファイルを相対 import する
-from .poisson_asap_solver import EXPAND, SHRINK, FIXED, border_mask, deform_mesh
+from .poisson_asap_solver import EXPAND, SHRINK, FIXED, BUFFER, border_mask, deform_mesh
 from .poisson_asap_remap import build_inverse_map
 
 # メッシュの可視化（show_img=True のとき）の保存先: このファイルと同じ場所の debug_mesh/
@@ -73,25 +79,51 @@ def compute_content_size(in_h, in_w, box_size=(800, 800)):
 
 def resize_region_map(region_map, out_h, out_w, thresh=0.5):
     """
-    元画像サイズの 0/1 マップを内容サイズへ縮小する。
-    面積平均（cv2.INTER_AREA）で「各出力画素に含まれる 1 の割合」を求め、
-    thresh 以上を 1、未満を 0 にする。
+    元画像サイズのマップ（0:縮小, 0.5:緩衝帯, 1:拡大）を内容サイズへ縮小する。
+    2値（0/1）のマップもそのまま渡せる（その場合は以前と同じ結果になる）。
+
+    やり方（段階ごとに「その段階以上」の割合を面積平均で求め、閾値で切る）:
+      expand_ratio : 各出力画素に含まれる「拡大(1)」の割合
+      keep_ratio   : 各出力画素に含まれる「拡大(1) または 緩衝帯(0.5)」の割合
+      keep_ratio  >= thresh -> 0.5（緩衝帯）
+      expand_ratio >= thresh -> 1  （拡大。緩衝帯より優先して上書き）
+      それ以外               -> 0  （縮小）
+    値そのもの（0/0.5/1）を面積平均して丸める方法にしなかった理由:
+      2値のマップでも拡大と縮小の境目で平均が 0.5 前後になり、元のマップにない
+      緩衝帯が勝手に生まれてしまう（2値モードの結果が以前と変わってしまう）ため。
+    この方法なら「拡大 ⊂ 拡大＋緩衝帯」の入れ子の関係も縮小後に保たれる
+    （面積平均は、領域が広がれば割合も増える処理なので expand_ratio <= keep_ratio）。
+
     注意: uint8 のまま INTER_AREA をかけると割合が 0/1 に丸められるので、float32 にしてから縮小する。
+    Returns: (out_h, out_w) の float32。値は 0, 0.5, 1 のいずれか
     """
     values = np.unique(region_map)
-    if not np.isin(values, [0, 1]).all():
-        raise ValueError(f"マップの値は 0/1 である必要があります（実際の値: {values}）")
-    ratio = cv2.resize(region_map.astype(np.float32), (out_w, out_h), interpolation=cv2.INTER_AREA)
-    return (ratio >= thresh).astype(np.uint8)
+    if not np.isin(values, [0, 0.5, 1]).all():
+        raise ValueError(f"マップの値は 0/0.5/1 である必要があります（実際の値: {values}）")
+
+    def area_ratio(mask):
+        """True/False のマスクを内容サイズへ面積平均で縮小し、True の割合 (0〜1) を返す"""
+        return cv2.resize(mask.astype(np.float32), (out_w, out_h), interpolation=cv2.INTER_AREA)
+
+    expand_ratio = area_ratio(region_map == 1)     # 拡大だけの割合
+    keep_ratio = area_ratio(region_map >= 0.5)     # 拡大＋緩衝帯の割合（縮小しない所の割合）
+
+    small_map = np.zeros((out_h, out_w), np.float32)   # まず全部を縮小(0)にする
+    small_map[keep_ratio >= thresh] = 0.5              # 縮小しない所を緩衝帯に
+    small_map[expand_ratio >= thresh] = 1.0            # その中で拡大の多い所を拡大に
+    return small_map
 
 
-def to_node_types(binary_map):
+def to_node_types(level_map):
     """
-    0/1 マップ（0:縮小, 1:拡大）を元コードのノード種別に変換する。
-      マップ 1 -> EXPAND(1), マップ 0 -> SHRINK(2), 外周 -> FIXED(0)
+    0/0.5/1 マップ（0:縮小, 0.5:緩衝帯, 1:拡大）を元コードのノード種別に変換する。
+      マップ 1 -> EXPAND(1), マップ 0 -> SHRINK(2), マップ 0.5 -> BUFFER(3), 外周 -> FIXED(0)
     外周はマップの値にかかわらず固定にする。
+    （変更: 引数名を binary_map から level_map にし、0.5 -> BUFFER を追加した）
     """
-    types = np.where(binary_map == 1, EXPAND, SHRINK).astype(np.int8)
+    types = np.full(level_map.shape, SHRINK, dtype=np.int8)   # まず全部を縮小にする
+    types[level_map == 1] = EXPAND
+    types[level_map == 0.5] = BUFFER    # 0.5 は float で正確に表せるので == で比べてよい
     types[border_mask(*types.shape)] = FIXED
     return types
 
@@ -179,11 +211,12 @@ def save_mesh_debug(fmap, name="mesh", step=10, save_dir=DEBUG_DIR):
 
     fig, axes = plt.subplots(1, 3, figsize=(24, 6))
 
-    # --- 左: ノード種別（3色に固定して、どの値がどの色かぶれないようにする）---
+    # --- 左: ノード種別（4色に固定して、どの値がどの色かぶれないようにする）---
+    #   変更: 緩衝帯（BUFFER=3）を黄色で追加。2値のマップでは黄色は現れない
     ax = axes[0]
-    cmap_types = matplotlib.colors.ListedColormap(["black", "tab:red", "tab:blue"])
-    ax.imshow(fmap.node_types, cmap=cmap_types, vmin=-0.5, vmax=2.5, interpolation="nearest")
-    ax.set_title("node types (black:fixed  red:expand  blue:shrink)")
+    cmap_types = matplotlib.colors.ListedColormap(["black", "tab:red", "tab:blue", "gold"])
+    ax.imshow(fmap.node_types, cmap=cmap_types, vmin=-0.5, vmax=3.5, interpolation="nearest")
+    ax.set_title("node types (black:fixed  red:expand  blue:shrink  yellow:buffer)")
 
     # --- 中央: 変形前の格子と変形後のメッシュを重ねる ---
     ax = axes[1]
@@ -321,7 +354,7 @@ class ForwardMap:
     in_size: tuple          # 元画像の (高さ, 幅)
     content_size: tuple     # 内容サイズ（メッシュ）の (高さ, 幅)
     scale: float            # 一様縮小の倍率（内容サイズ / 元画像）
-    node_types: np.ndarray  # (N, M) ノード種別 0:固定, 1:拡大, 2:縮小
+    node_types: np.ndarray  # (N, M) ノード種別 0:固定, 1:拡大, 2:縮小, 3:緩衝帯
     src: np.ndarray         # (N, M, 2) 各ノードの元画像上の位置 (x, y)
     dst: np.ndarray         # (N, M, 2) 各ノードの変形後の位置 (x, y)（内容サイズの画素座標）
     n_fold: int             # 裏返った三角形の数（0 が正常）
@@ -332,7 +365,8 @@ def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
                       scale_expand=2.0, scale_shrink=0.5, w_target=1.0, w_asap=1.0,
                       name=None, show_img=False):
     """
-    region_map: get_expand_region(元画像) の出力。元画像と同じ (H, W) の 0/1 マップ（0:縮小, 1:拡大）
+    region_map: get_expand_region(元画像) の出力。元画像と同じ (H, W) のマップ
+                （0:縮小, 0.5:緩衝帯, 1:拡大。2値の 0/1 でもよい）
     box_size  : 縮小の枠 (幅, 高さ)。既定 800x800
     thresh    : マップ縮小時の閾値（面積平均した割合がこれ以上なら拡大）
     name      : 可視化画像のファイル名に使う名前（None なら "mesh"）
@@ -346,9 +380,9 @@ def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
     in_h, in_w = region_map.shape[:2]
     # 手順2: 枠に収まる縮小後のサイズ（= メッシュのサイズ）を決める
     out_h, out_w, scale = compute_content_size(in_h, in_w, box_size)
-    # 手順3: 元画像サイズのマップを、面積平均＋閾値で縮小後のサイズの 0/1 マップにする
+    # 手順3: 元画像サイズのマップを、面積平均＋閾値で縮小後のサイズの 0/0.5/1 マップにする
     small_map = resize_region_map(region_map, out_h, out_w, thresh)
-    # 手順4: 0/1 マップを元コードのノード種別（0:固定, 1:拡大, 2:縮小）に直す
+    # 手順4: マップを元コードのノード種別（0:固定, 1:拡大, 2:縮小, 3:緩衝帯）に直す
     node_types = to_node_types(small_map)
     # 手順5: ポアソン＋ASAP の行列計算で、各ノードの変形後の位置 dst を求める
     _, dst = deform_mesh((out_h, out_w), node_types, scale_expand, scale_shrink,
@@ -370,14 +404,27 @@ def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
 # ===========================================================================
 # 動作確認（元コードと同じく run_and_visualize と __main__）
 # ===========================================================================
-def make_dummy_region(H, W, n_rect=40, size=50, seed=0):
-    """get_expand_region の代わり: 元画像サイズのマップに正方形の拡大領域をランダムに置く"""
+def make_dummy_region(H, W, n_rect=40, size=50, seed=0, buffer=0):
+    """
+    get_expand_region の代わり: 元画像サイズのマップに正方形の拡大領域をランダムに置く。
+    buffer: 0 なら 0/1 の2値マップ（以前と同じ）。
+            1 以上なら、拡大領域の周り buffer 画素（元画像の画素）を緩衝帯 0.5 にした3段階マップ。
+            （変更: 3段階の動作確認用に追加。緩衝帯は拡大領域を膨張させた分として作る）
+    """
     rng = np.random.default_rng(seed)
     region = np.zeros((H, W), np.uint8)
     for _ in range(n_rect):
         y, x = rng.integers(0, H - size), rng.integers(0, W - size)
         region[y:y + size, x:x + size] = 1
-    return region
+    if buffer <= 0:
+        return region
+    # 拡大領域を buffer 画素だけ膨張させ、増えた部分（膨張後 - 元）を緩衝帯にする
+    kernel = np.ones((2 * buffer + 1, 2 * buffer + 1), np.uint8)
+    dilated = cv2.dilate(region, kernel)
+    level = np.zeros((H, W), np.float32)
+    level[dilated == 1] = 0.5   # 膨張した範囲をまず緩衝帯に
+    level[region == 1] = 1.0    # 元の拡大領域を拡大に戻す
+    return level
 
 
 def run_and_visualize():
@@ -388,15 +435,21 @@ def run_and_visualize():
     import matplotlib.pyplot as plt
 
     # VisDrone の代表的な 4:3 と 16:9 のサイズで確認（各2枚目は分解の使い回しで速くなるはず）
-    cases = [((1050, 1400), 0), ((1050, 1400), 1), ((765, 1360), 2), ((765, 1360), 3)]
+    # 各要素: ((高さ, 幅), 乱数の種, 緩衝帯の幅)。緩衝帯の幅 0 は2値マップ
+    # 変更: 最後に緩衝帯つき（3段階）を追加。同じサイズなので分解は使い回され、可視化はこの1枚で行う
+    cases = [((1050, 1400), 0, 0), ((1050, 1400), 1, 0), ((765, 1360), 2, 0), ((765, 1360), 3, 0),
+             ((765, 1360), 3, 10)]
     fmap = None
-    for (H, W), seed in cases:
-        region = make_dummy_region(H, W, seed=seed)
+    for (H, W), seed, buffer in cases:
+        region = make_dummy_region(H, W, seed=seed, buffer=buffer)
         t0 = time.perf_counter()
         fmap = build_forward_map(region)
         dt = time.perf_counter() - t0
-        print(f"{W}x{H} -> 内容 {fmap.content_size[1]}x{fmap.content_size[0]}: {dt:.2f}s, "
-              f"裏返り={fmap.n_fold}, 最小面積={fmap.min_area:.3f}")
+        # ノード種別ごとの割合（緩衝帯が正しく入ったかの確認用。外周の固定ノードは除く）
+        inner = fmap.node_types[1:-1, 1:-1]
+        print(f"{W}x{H} (緩衝帯 {buffer}px) -> 内容 {fmap.content_size[1]}x{fmap.content_size[0]}: "
+              f"{dt:.2f}s, 裏返り={fmap.n_fold}, 最小面積={fmap.min_area:.3f}, "
+              f"拡大 {np.mean(inner == EXPAND) * 100:.1f}%, 緩衝帯 {np.mean(inner == BUFFER) * 100:.1f}%")
 
     # メッシュと裏返りの可視化（show_img=True と同じ処理）を最後の1枚で確認する -> debug_mesh/ に保存
     print(f"メッシュの可視化を保存しました: {save_mesh_debug(fmap, 'dummy')}")
@@ -412,7 +465,7 @@ def run_and_visualize():
     # 最後の1枚を描画
     fig, axes = plt.subplots(1, 3, figsize=(24, 5))
     axes[0].imshow(fmap.node_types)
-    axes[0].set_title("node types (0:fixed 1:expand 2:shrink)")
+    axes[0].set_title("node types (0:fixed 1:expand 2:shrink 3:buffer)")
     ax = axes[1]
     ax.set_title("Forward Mesh: dst (every 10th line)")
     plot_mesh(ax, fmap.dst[..., 0], fmap.dst[..., 1], 'red', 'Deformed', step=10)
