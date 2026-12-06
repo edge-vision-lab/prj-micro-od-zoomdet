@@ -201,8 +201,10 @@ def save_histogram(records, metric, path, bins, log_x, hist_range, log):
     if log_x:
         ax.set_xscale('log')
     ax.set_xlim(lo, hi)  # 手法間で見比べられるよう横軸を固定する
+    ax.set_ylim(0, 5000)  #  縦軸の最大値を4500に固定
     ax.set_xlabel(metric)
     ax.set_ylabel('count')
+    ax.grid(axis='y', linestyle='--', alpha=0.5)
     ax.set_title(f'{metric} (n={len(records)}, out of range: <{lo} {n_below}, >{hi} {n_above})')
     ax.legend()
     fig.tight_layout()
