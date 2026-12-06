@@ -57,6 +57,23 @@ def _init_worker(cfg):
     _CFG = cfg
 
 
+def print_fold_stats(n_fold):
+    """
+    裏返りの箇所数（画像ごとの fmap.n_fold）の合計・平均・中央値・最大を出す。
+    全画像で見た値と、裏返りのあった画像だけで見た値の2通り
+    （全画像で見ると、裏返りのない画像の 0 が多く中央値がほぼ 0 になるため）
+    n_fold: 画像ごとの箇所数の配列
+    """
+    print(f"  裏返りの箇所数: 合計 {int(n_fold.sum())} 箇所")
+    folded = n_fold[n_fold > 0]   # 裏返りのあった画像だけ
+    for label, values in (("全画像", n_fold), ("裏返りのあった画像のみ", folded)):
+        if len(values) == 0:
+            print(f"    {label}: 該当なし")
+            continue
+        print(f"    {label}（{len(values)} 枚）: 平均 {values.mean():.1f}, "
+              f"中央値 {np.median(values):.1f}, 最大 {int(values.max())} 箇所/枚")
+        
+
 def process_one(job):
     """
     1枚分の処理。job = (画像情報 dict, その画像の正解のリスト)
@@ -177,6 +194,8 @@ def main():
     print(f"  拡大領域の割合: 平均 {region.mean() * 100:.1f}%（最小 {region.min() * 100:.1f}%, "
           f"最大 {region.max() * 100:.1f}%）")
     print(f"  裏返りのあった画像: {sum(lg['n_fold'] > 0 for lg in logs)} 枚")
+    # 枚数だけでは差が見えにくいので、1枚あたりの裏返りの箇所数も出す
+    print_fold_stats(np.array([lg["n_fold"] for lg in logs]))
     print(f"  変形後に幅か高さが1画素未満のボックス: {sum(lg['n_small'] for lg in logs)} 個"
           f"（mmdet の学習では読み込み時に除外される）")
 
