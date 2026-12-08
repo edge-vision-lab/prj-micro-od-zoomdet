@@ -28,8 +28,27 @@
     {out-dir}/meshes/{元の名前}.npz     変形後のノード位置と逆写像（--save-mesh のとき）
     {out-dir}/settings.json            作成時の設定（あとで条件を確認するため）
   注意: --box は出力の大きさ（W H）、--bbox-* はボックスの作り方で、別のもの
+
+【変更（画像ごとの拡大率）】
+  - --adaptive-expand を付けると、拡大領域の割合に応じて画像ごとに拡大率を変える
+    （ルールは poisson_asap_image.adaptive_scale_expand。基準は --scale-expand、
+      下限・上限は --expand-min, --expand-max。縮小率 --scale-shrink は固定）
+    付けなければ、これまでどおり全画像 --scale-expand。
+  - annotations.json の各画像情報に、使った拡大率 scale_expand と拡大領域の割合 expand_ratio を残す
+    （image_id で calc_magnification の結果とつなげて、達成された拡大率を確認するため）
+  - ログの最後に、画像ごとの拡大率の分布（最小・平均・中央値・最大）を出す
+  使い方の例:
+    python tools/make_deformed_dataset.py ... --scale-expand 2.0 --scale-shrink 0.5 \
+        --adaptive-expand --expand-min 1.2 --expand-max 3.0
+
+【変更（拡大率の記録）】
+  - 画面に出す内容を {out-dir}/make_dataset.log にも書く（追記。3段階マップのブランチと同じ仕組み）
+  - 画像ごとの目標の拡大率と拡大領域の割合を {out-dir}/per_image.csv に保存する
+    （あとで評価結果と image_id でつなげる用）
+  - ログの最後に、目標の拡大率の分布（分位点と区間ごとの枚数）を出す
 """
 import argparse
+import csv   # 変更: per_image.csv の保存
 import json
 import os
 import sys
@@ -45,11 +64,74 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from edge_poisson_asap.make_expand_region import get_expand_region   # noqa: E402
 from edge_poisson_asap.poisson_asap_image import nonuniform_resize    # noqa: E402
+# 変更: 画像ごとの拡大率（引数の追加・拡大率の決定・ルールの表示）
+from edge_poisson_asap.poisson_asap_image import (add_adaptive_args, decide_scale_expand,  # noqa: E402
+                                                  describe_adaptive, print_scale_summary)
 from edge_poisson_asap.box_transform import forward_bbox               # noqa: E402
 from edge_poisson_asap.box_method import add_box_args                  # noqa: E402
 
+# 変更: ログと画像ごとの記録のファイル名（out-dir の直下に置く）
+LOG_NAME = "make_dataset.log"
+PER_IMAGE_CSV_NAME = "per_image.csv"
+
 # 各ワーカー（並列処理のプロセス）が共有する設定。initializer で一度だけ入れる
 _CFG = None
+
+
+class Tee:
+    """
+    （変更: 3段階マップのブランチから移植）
+    書き込まれた文字列を、元の出力先（画面）とログファイルの両方に書くもの。
+    sys.stdout / sys.stderr をこれに差し替えると、print もエラー表示もログに残る。
+    """
+
+    def __init__(self, stream, log_file):
+        self.stream = stream        # 元の出力先（sys.stdout または sys.stderr）
+        self.log_file = log_file    # 開いたログファイル（stdout と stderr で共有）
+
+    def write(self, text):
+        self.stream.write(text)
+        self.log_file.write(text)
+        self.log_file.flush()       # 途中で止まっても、そこまでの内容が残るようにすぐ書き出す
+
+    def flush(self):
+        self.stream.flush()
+        self.log_file.flush()
+
+
+def start_log(out_dir):
+    """
+    （変更: 3段階マップのブランチから移植）
+    画面への出力を {out_dir}/make_dataset.log にも書くようにする。
+    追記モードで開き、最初に日時と実行したコマンドを区切りとして書く。
+    Returns: ログファイルのパス
+    """
+    log_path = os.path.join(out_dir, LOG_NAME)
+    log_file = open(log_path, "a", encoding="utf-8")   # プログラム終了まで開いたままにする
+    sys.stdout = Tee(sys.stdout, log_file)
+    sys.stderr = Tee(sys.stderr, log_file)
+    print("=" * 70)
+    print(f"開始: {time.strftime('%Y-%m-%d %H:%M:%S')}（コンテナの時刻。UTC）")
+    print(f"コマンド: python {' '.join(sys.argv)}")
+    return log_path
+
+
+# 変更: per_image.csv に書く項目（log の中のキー）
+PER_IMAGE_FIELDS = ["image_id", "file_name", "region", "scale_expand"]
+
+
+def save_per_image_csv(path, logs):
+    """
+    （変更: 追加）画像ごとの記録を CSV に保存する（image_id 順）。
+    logs: process_one の log のリスト。PER_IMAGE_FIELDS の項目だけを書く
+      region      : 拡大領域の割合（元画像のマップの画素単位）
+      scale_expand: その画像の目標の拡大率
+    """
+    rows = sorted(logs, key=lambda lg: lg["image_id"])
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=PER_IMAGE_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def _init_worker(cfg):
@@ -88,10 +170,13 @@ def process_one(job):
 
     # 1. マップ作成（確認用の画像は保存しない）
     region_map = get_expand_region(img, stem, show_img=False)
+    # 変更: この画像の拡大率を決める（--adaptive-expand がなければ --scale-expand のまま）
+    #   s_e: 使う拡大率, p: 拡大領域の割合（画素単位）
+    s_e, p = decide_scale_expand(cfg, region_map)
     # 2. 非一様縮小
     warped, fmap, (map_x, map_y) = nonuniform_resize(
         img, region_map, tuple(cfg["box"]), thresh=cfg["thresh"],
-        scale_expand=cfg["scale_expand"], scale_shrink=cfg["scale_shrink"],
+        scale_expand=s_e, scale_shrink=cfg["scale_shrink"],
         w_target=cfg["w_target"], w_asap=cfg["w_asap"])
     cv2.imwrite(os.path.join(cfg["out_dir"], "images", stem + ".png"), warped)
 
@@ -118,7 +203,12 @@ def process_one(job):
     new_info["height"], new_info["width"] = warped.shape[:2]
     # 元画像の大きさも残しておく（評価で元の座標に戻すときに使う）
     new_info["orig_height"], new_info["orig_width"] = img.shape[:2]
-    log = {"region": float(region_map.mean()), "n_fold": fmap.n_fold,
+    # 変更: 使った拡大率と拡大領域の割合を残す（あとで image_id で拡大率の結果とつなげる用）
+    new_info["scale_expand"] = round(float(s_e), 4)
+    new_info["expand_ratio"] = round(float(p), 4)
+    # 変更: image_id, file_name, 目標の拡大率を追加（per_image.csv に使う）
+    log = {"image_id": img_info["id"], "file_name": img_info["file_name"],
+           "region": round(p, 6), "scale_expand": round(float(s_e), 6), "n_fold": fmap.n_fold,
            "n_small": int(sum(1 for a in new_anns if a["bbox"][2] < 1 or a["bbox"][3] < 1))}
     return new_info, new_anns, log
 
@@ -136,6 +226,9 @@ def parse_args():
     parser.add_argument("--scale-shrink", type=float, default=0.5)
     parser.add_argument("--w-target", type=float, default=1.0)
     parser.add_argument("--w-asap", type=float, default=1.0)
+    # 変更: 画像ごとの拡大率（--adaptive-expand, --expand-min, --expand-max）。
+    #       poisson_asap_image.py のデバッグ用と同じ引数・既定値
+    add_adaptive_args(parser)
     # 正解ボックスの作り方（--bbox-mode, --bbox-n-per-side）。正解を作る側なので既定値を持たせる
     add_box_args(parser, from_settings=False)
     parser.add_argument("--save-mesh", action="store_true", help="評価用にノード位置を保存（val 用）")
@@ -147,11 +240,19 @@ def parse_args():
 
 def main():
     args = parse_args()
-    print(f"正解ボックスの作り方: mode={args.bbox_mode}, n_per_side={args.bbox_n_per_side}")
-
+    # 変更: ログを残すため、表示より先に保存先を作ってログを開始する
     os.makedirs(os.path.join(args.out_dir, "images"), exist_ok=True)
     if args.save_mesh:
         os.makedirs(os.path.join(args.out_dir, "meshes"), exist_ok=True)
+    log_path = start_log(args.out_dir)
+
+    print(f"正解ボックスの作り方: mode={args.bbox_mode}, n_per_side={args.bbox_n_per_side}")
+    # 変更: 拡大率の決め方を最初に出す（ルールの設定に誤りがあればここで止まる）
+    if args.adaptive_expand:
+        print(describe_adaptive(args.scale_expand, args.scale_shrink,
+                                args.expand_min, args.expand_max))
+    else:
+        print(f"拡大率: 全画像 {args.scale_expand}（固定）")
 
     with open(args.ann) as f:
         coco = json.load(f)
@@ -167,6 +268,9 @@ def main():
            "thresh": args.thresh, "scale_expand": args.scale_expand,
            "scale_shrink": args.scale_shrink, "w_target": args.w_target,
            "w_asap": args.w_asap, "save_mesh": args.save_mesh,
+           # 変更: 画像ごとの拡大率の設定
+           "adaptive_expand": args.adaptive_expand,
+           "expand_min": args.expand_min, "expand_max": args.expand_max,
            "bbox_mode": args.bbox_mode, "bbox_n_per_side": args.bbox_n_per_side}
 
     new_images, new_anns, logs = [], [], []
@@ -193,11 +297,20 @@ def main():
     print(f"完了: {len(new_images)} 枚, ボックス {len(new_anns)} 個")
     print(f"  拡大領域の割合: 平均 {region.mean() * 100:.1f}%（最小 {region.min() * 100:.1f}%, "
           f"最大 {region.max() * 100:.1f}%）")
+    # 変更: 目標の拡大率の分布（poisson_asap_image.py のテストと同じ出力）
+    print_scale_summary([lg["scale_expand"] for lg in logs], args)
+    # 画像ごとの記録（評価のときに image_id でつなげる）
+    csv_path = os.path.join(args.out_dir, PER_IMAGE_CSV_NAME)
+    save_per_image_csv(csv_path, logs)
+    print(f"  画像ごとの記録: {csv_path}")
     print(f"  裏返りのあった画像: {sum(lg['n_fold'] > 0 for lg in logs)} 枚")
     # 枚数だけでは差が見えにくいので、1枚あたりの裏返りの箇所数も出す
     print_fold_stats(np.array([lg["n_fold"] for lg in logs]))
     print(f"  変形後に幅か高さが1画素未満のボックス: {sum(lg['n_small'] for lg in logs)} 個"
           f"（mmdet の学習では読み込み時に除外される）")
+    # 変更: 終了時刻と合計時間、ログの場所
+    print(f"終了: {time.strftime('%Y-%m-%d %H:%M:%S')}（UTC）, 合計 {time.perf_counter() - t0:.0f}s")
+    print(f"ログ: {log_path}")
 
 
 if __name__ == "__main__":

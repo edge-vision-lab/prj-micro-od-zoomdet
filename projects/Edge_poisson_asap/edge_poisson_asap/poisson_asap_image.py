@@ -7,6 +7,18 @@
   - nonuniform_resize : 1枚の画像について、マップ -> 順写像 -> 逆写像 -> remap をまとめて行う
   - edge_nonuniform_resize : 画像だけを渡すと、make_expand_region.get_expand_region で
                         マップを作ってから nonuniform_resize を行う（実際に使う入口）
+  - adaptive_scale_expand : （変更: 追加）拡大領域の割合 p から、その画像の拡大率を決める
+
+【変更（画像ごとの拡大率）】
+  拡大領域の割合 p（元画像のマップの画素単位）に応じて、拡大率を画像ごとに変える。
+  外周固定なので、ある直線上で拡大の割合が p のとき、目標が矛盾しない条件はおよそ
+      p * s_e + (1 - p) * s_s = 1   ->   p = (1 - s_s) / (s_e - s_s)   （balanced_ratio）
+  この式で、基準の拡大率 s_base（= --scale-expand）と下限 s_min が釣り合う p を求め、
+  2点 (p_base, s_base), (p_hi, s_min) を通る直線で拡大率を決める。
+  範囲外は s_min（p が大きい側）と s_max（p が小さい側）で頭打ちにする。
+  例: s_base=2.0, s_s=0.5, s_min=1.2 -> p_base=1/3, p_hi=0.714
+  固定値は式から決まるので、データセットを分析してパラメータを決める必要はない。
+  縮小率 s_s は固定。行列（LU 分解）は倍率に依存しないので、画像ごとに倍率を変えても使い回せる。
 
 nonuniform_resize(..., name=名前, show_img=True) とすると、メッシュの可視化を
 poisson_asap_warp.DEBUG_DIR（debug_mesh/）に {名前}_mesh.png として保存する。
@@ -16,13 +28,17 @@ poisson_asap_warp.DEBUG_DIR（debug_mesh/）に {名前}_mesh.png として保�
 動作確認 / make_deformed_dataset.py のデバッグ用（projects/Edge_poisson_asap/ で実行）:
     python -m edge_poisson_asap.poisson_asap_image --image 画像 [画像 ...] \
         [--scale-expand 2.0 --scale-shrink 0.5 --w-target 1.0 --w-asap 1.0 --thresh 0.5]
+        [--adaptive-expand --expand-min 1.2 --expand-max 3.0]   # 画像ごとの拡大率（変更: 追加）
   --image には画像ファイルかフォルダを1つ以上指定する（フォルダなら中の画像を名前順に --limit 枚）。
   変形の強さ（--scale-expand など）は make_deformed_dataset.py と同じ引数・同じ既定値にしてあるので、
   データセットを作る前に、使う設定での変形・メッシュ・裏返りを数枚で下見するのに使える。
   結果の画像はこのファイルと同じ場所の deform_images/ に保存する（--out-dir で変更可）。
   メッシュの可視化は同じ場所の debug_mesh/ に保存する（poisson_asap_warp.DEBUG_DIR）。
+  （変更: 追加）最後に目標の拡大率の分布を出し、画像ごとの記録を {out-dir}/per_image.csv に保存する
+  （make_deformed_dataset.py と同じ出力。分布の表示は print_scale_summary を共通で使う）
 """
 import argparse
+import csv   # 変更: per_image.csv の保存
 import os
 import time
 
@@ -92,6 +108,44 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
     return warped, fmap, (map_x, map_y)
 
 
+# ===========================================================================
+# （変更: 追加）画像ごとの拡大率
+# ===========================================================================
+def balanced_ratio(scale_expand, scale_shrink):
+    """
+    拡大率 scale_expand・縮小率 scale_shrink のとき、目標が矛盾しない拡大領域の割合 p。
+      p * s_e + (1 - p) * s_s = 1  を p について解いたもの
+    例: (2.0, 0.5) -> 1/3,  (1.2, 0.5) -> 0.714,  (3.0, 0.5) -> 0.2
+    """
+    return (1.0 - scale_shrink) / (scale_expand - scale_shrink)
+
+
+def adaptive_scale_expand(p, scale_base=2.0, scale_shrink=0.5, scale_min=1.2, scale_max=3.0):
+    """
+    拡大領域の割合 p（0〜1）から、その画像の拡大率を決める。
+      p_base = balanced_ratio(scale_base, scale_shrink)  基準の拡大率が釣り合う割合
+      p_hi   = balanced_ratio(scale_min,  scale_shrink)  下限の拡大率が釣り合う割合
+      2点 (p_base, scale_base), (p_hi, scale_min) を通る直線を
+      [scale_min, scale_max] の範囲に切り詰める
+    p が小さい（拡大領域が狭い）ほど大きく拡大する。
+    scale_base: 基準の拡大率（--scale-expand）
+    scale_min, scale_max: 拡大率の下限・上限
+    """
+    if not (scale_shrink < 1.0 < scale_min < scale_base <= scale_max):
+        raise ValueError("縮小率 < 1 < 下限 < 基準 <= 上限 である必要があります"
+                         f"（縮小 {scale_shrink}, 下限 {scale_min}, 基準 {scale_base}, 上限 {scale_max}）")
+    p_base = balanced_ratio(scale_base, scale_shrink)
+    p_hi = balanced_ratio(scale_min, scale_shrink)
+    slope = (scale_base - scale_min) / (p_hi - p_base)   # p が 1 増えたときの拡大率の減り方
+    s = scale_base + slope * (p_base - p)
+    return float(np.clip(s, scale_min, scale_max))
+
+
+def expand_ratio(region_map):
+    """拡大領域の割合（元画像のマップの画素単位。マップは 0/1 の前提）"""
+    return float(np.mean(region_map == 1))
+
+
 def edge_nonuniform_resize(img, box_size=(800, 800), **kwargs):
     """
     画像だけを渡して非一様縮小する入口。
@@ -152,6 +206,86 @@ def save_comparison(path, img, region_map, uniform, warped):
     plt.close(fig)
 
 
+def add_adaptive_args(parser):
+    """
+    （変更: 追加）画像ごとの拡大率の引数。make_deformed_dataset.py でも同じものを使う。
+    基準の拡大率は --scale-expand をそのまま使う。
+    """
+    parser.add_argument("--adaptive-expand", action="store_true",
+                        help="拡大領域の割合に応じて、画像ごとに拡大率を変える（基準は --scale-expand）")
+    parser.add_argument("--expand-min", type=float, default=1.2,
+                        help="画像ごとの拡大率の下限（--adaptive-expand のとき。既定 1.2）")
+    parser.add_argument("--expand-max", type=float, default=3.0,
+                        help="画像ごとの拡大率の上限（--adaptive-expand のとき。既定 3.0）")
+
+
+def decide_scale_expand(args_or_cfg, region_map):
+    """
+    （変更: 追加）この画像で使う拡大率と、拡大領域の割合 p を返す。
+    args_or_cfg: argparse の結果（属性）または cfg の dict。
+      adaptive_expand, scale_expand, scale_shrink, expand_min, expand_max を読む
+    --adaptive-expand がなければ、これまでどおり --scale-expand をそのまま使う。
+    Returns: (拡大率, p)
+    """
+    get = (args_or_cfg.get if isinstance(args_or_cfg, dict)
+           else lambda k: getattr(args_or_cfg, k))
+    p = expand_ratio(region_map)
+    if not get("adaptive_expand"):
+        return get("scale_expand"), p
+    s = adaptive_scale_expand(p, get("scale_expand"), get("scale_shrink"),
+                              get("expand_min"), get("expand_max"))
+    return s, p
+
+
+def describe_adaptive(scale_base, scale_shrink, scale_min, scale_max):
+    """（変更: 追加）ルールの設定を1行で表す（ログの最初に出す用）"""
+    p_base = balanced_ratio(scale_base, scale_shrink)
+    p_hi = balanced_ratio(scale_min, scale_shrink)
+    p_max = p_base - (scale_max - scale_base) * (p_hi - p_base) / (scale_base - scale_min)
+    return (f"画像ごとの拡大率: 拡大領域 {p_base * 100:.1f}% で {scale_base}, "
+            f"{p_hi * 100:.1f}% 以上で {scale_min}（下限）, "
+            f"上限 {scale_max}（{max(p_max, 0) * 100:.1f}% 以下"
+            + ("。割合 0 でも届かない" if p_max < 0 else "") + "）")
+
+
+# 変更: 拡大率の分布を区間ごとの枚数で出すときの区間の幅
+SCALE_BIN_WIDTH = 0.2
+
+
+def print_distribution(label, values, bin_width=None, fmt=".3f"):
+    """
+    （変更: 追加）値の分布を出す: 平均と分位点（最小, 5%, 25%, 中央値, 75%, 95%, 最大）。
+    bin_width を指定すると、区間ごとの枚数も出す（例: 幅 0.2 なら [1.2, 1.4) の枚数 …）。
+    """
+    v = np.asarray(values, dtype=float)
+    q = np.percentile(v, [0, 5, 25, 50, 75, 95, 100])
+    print(f"  {label}（{len(v)} 枚）: 平均 {v.mean():{fmt}}")
+    print(f"    分位点: 最小 {q[0]:{fmt}}, 5% {q[1]:{fmt}}, 25% {q[2]:{fmt}}, 中央値 {q[3]:{fmt}}, "
+          f"75% {q[4]:{fmt}}, 95% {q[5]:{fmt}}, 最大 {q[6]:{fmt}}")
+    if bin_width:
+        # 区間の端を bin_width の倍数にそろえる（値が全部同じでも1区間はできるようにする）
+        lo = np.floor(v.min() / bin_width) * bin_width
+        hi = max(np.ceil(v.max() / bin_width) * bin_width, lo + bin_width)
+        edges = np.arange(lo, hi + bin_width / 2, bin_width)
+        counts, _ = np.histogram(v, bins=edges)
+        print("    区間ごとの枚数: " + ", ".join(
+            f"[{a:.1f}, {b:.1f}) {c}" for a, b, c in zip(edges[:-1], edges[1:], counts)))
+
+
+def print_scale_summary(scales, args):
+    """
+    （変更: 追加）目標の拡大率の分布を出す。make_deformed_dataset.py とこのファイルのテストで共通。
+    scales: 画像ごとの目標の拡大率
+    args  : adaptive_expand, expand_min, expand_max を持つもの（argparse の結果）
+    """
+    s_all = np.asarray(scales, dtype=float)
+    print_distribution("目標の拡大率", s_all, bin_width=SCALE_BIN_WIDTH)
+    if args.adaptive_expand:
+        # 下限・上限で頭打ちになった画像の数（ルールの範囲が合っているかの目安）
+        print(f"    下限 {args.expand_min} の画像: {int(np.sum(s_all <= args.expand_min))} 枚, "
+              f"上限 {args.expand_max} の画像: {int(np.sum(s_all >= args.expand_max))} 枚")
+
+
 def parse_args():
     """
     コマンドライン引数を読む（main が長くならないよう分けた）。
@@ -175,6 +309,7 @@ def parse_args():
                         help="目標倍率を優先する強さ（大きいほど倍率どおりに変形）")
     parser.add_argument("--w-asap", type=float, default=1.0,
                         help="形のゆがみを抑える強さ（大きいほど裏返りにくいが倍率は甘くなる）")
+    add_adaptive_args(parser)   # 変更: 画像ごとの拡大率の引数
     parser.add_argument("--out-dir",
                         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "deform_images"),
                         help="結果の保存先。既定はこのファイルと同じ場所の deform_images/")
@@ -193,10 +328,16 @@ def main():
     print(f"変形の設定: box={box_size}, thresh={args.thresh}, "
           f"scale_expand={args.scale_expand}, scale_shrink={args.scale_shrink}, "
           f"w_target={args.w_target}, w_asap={args.w_asap}")
+    # 変更: 画像ごとの拡大率を使うときは、ルールの中身も出す
+    if args.adaptive_expand:
+        print(describe_adaptive(args.scale_expand, args.scale_shrink,
+                                args.expand_min, args.expand_max))
 
     files = collect_images(args.image, args.limit)
     if not files:
         raise FileNotFoundError(f"画像が見つかりません: {args.image}")
+
+    records = []   # 変更: 画像ごとの記録（名前, 拡大領域の割合, 目標の拡大率）
 
     for n, path in enumerate(files):
         img = cv2.imread(path)            # BGR, uint8
@@ -209,6 +350,9 @@ def main():
         t0 = time.perf_counter()
         region_map = get_expand_region(img,name,show_img=True)
         t1 = time.perf_counter()
+        # 変更: この画像の拡大率を決める（--adaptive-expand がなければ --scale-expand のまま）
+        s_e, p = decide_scale_expand(args, region_map)
+        warp_kwargs["scale_expand"] = s_e
         # show_img=True: メッシュの可視化を debug_mesh/{name}_mesh.png に保存（時間に含まれる）
         # warp_kwargs: コマンドラインで指定した変形の強さ（--scale-expand など）
         warped, fmap, _ = nonuniform_resize(img, region_map, box_size,
@@ -219,8 +363,11 @@ def main():
         #   メッシュ上の可視化（_mesh.png, _fold.png）は build_forward_map 側で保存済み
         save_fold_overlay(warped, fmap, name)
         print(f"[{name}] 元画像 {img.shape[1]}x{img.shape[0]} -> {warped.shape[1]}x{warped.shape[0]}, "
-              f"拡大領域 {region_map.mean() * 100:.1f}%, 裏返り={fmap.n_fold}, "
+              f"拡大領域 {p * 100:.1f}%, 拡大率 {s_e:.3f}, 裏返り={fmap.n_fold}, "
               f"マップ作成 {t1 - t0:.2f}s, 非一様縮小 {t2 - t1:.2f}s（サイズの初回は分解を含む）")
+        # 変更: 画像ごとの記録（テストには image_id がないので、ファイル名で残す）
+        records.append({"file_name": os.path.basename(path),
+                        "region": round(p, 6), "scale_expand": round(float(s_e), 6)})
 
         # --- 1枚目だけ: 変形しない設定の remap が一様縮小（cv2.resize）と一致するか ---
         #   これは remap 処理そのものの正しさを確かめる検証なので、指定した倍率とは無関係に
@@ -237,6 +384,16 @@ def main():
         save_comparison(os.path.join(args.out_dir, f"{name}_remap_check.png"),
                         img, region_map, uniform, warped)
     print(f"保存先: {args.out_dir}（*_remap_check.png, *_uniform.png, *_warped.png）")
+
+    # 変更: 目標の拡大率の分布と、画像ごとの記録（make_deformed_dataset.py と同じ内容）
+    if records:
+        print_scale_summary([r["scale_expand"] for r in records], args)
+        csv_path = os.path.join(args.out_dir, "per_image.csv")
+        with open(csv_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["file_name", "region", "scale_expand"])
+            writer.writeheader()
+            writer.writerows(records)
+        print(f"  画像ごとの記録: {csv_path}")
 
 
 if __name__ == "__main__":
