@@ -39,6 +39,14 @@
     --score-thr 0.01 --save-pred-dir work_dirs/eval_visdrone_poisson_asap_mean3_3-05/deformed_eval\
     2>&1 | tee work_dirs/eval_visdrone_poisson_asap_mean3_3-05/deformed_eval/eval_orig_sizes.log
 
+  PYTHONPATH=projects/Edge_poisson_asap:$PYTHONPATH python projects/Edge_poisson_asap/tools/eval_deformed_orig_sizes.py \
+        --warp-dir data_ann/VisDrone_poisson_asap_mean3_2-05adapt/val \
+        --gt-orig data_ann/VisDrone/my_val.json \
+        --config $CFG \
+        --checkpoint $CKPT \
+        --score-thr 0.01 --save-pred-dir $OUT/deformed_eval \
+        2>&1 | tee $OUT/deformed_eval/eval_orig_sizes.log
+
   # 保存した検出結果で、サイズ区分を変形後の面積にして評価し直す（推論しない）
   # （引数の定義に edge_poisson_asap.box_method を使うので、読み込みのときも PYTHONPATH は必要）
   PYTHONPATH=projects/Edge_poisson_asap:$PYTHONPATH python projects/Edge_poisson_asap/tools/eval_deformed_orig_sizes.py \
