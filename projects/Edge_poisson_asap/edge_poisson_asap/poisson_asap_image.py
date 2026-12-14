@@ -11,13 +11,25 @@
 
 【変更（画像ごとの拡大率）】
   拡大領域の割合 p（元画像のマップの画素単位）に応じて、拡大率を画像ごとに変える。
-  外周固定なので、ある直線上で拡大の割合が p のとき、目標が矛盾しない条件はおよそ
-      p * s_e + (1 - p) * s_s = 1   ->   p = (1 - s_s) / (s_e - s_s)   （balanced_ratio）
-  この式で、基準の拡大率 s_base（= --scale-expand）と下限 s_min が釣り合う p を求め、
-  2点 (p_base, s_base), (p_hi, s_min) を通る直線で拡大率を決める。
-  範囲外は s_min（p が大きい側）と s_max（p が小さい側）で頭打ちにする。
-  例: s_base=2.0, s_s=0.5, s_min=1.2 -> p_base=1/3, p_hi=0.714
-  固定値は式から決まるので、データセットを分析してパラメータを決める必要はない。
+  （修正: 2次元の面積の保存に変更）
+  外周固定なので変形の前後で全体の面積は変わらない。拡大領域のセルが縦横とも s_e 倍、
+  縮小領域のセルが縦横とも s_s 倍になるとすると、目標が矛盾しないための必要条件は
+      p * s_e^2 + (1 - p) * s_s^2 = 1   ->   p = (1 - s_s^2) / (s_e^2 - s_s^2)   （balanced_ratio）
+  （必要条件: 満たさないと目標どおりにはならない条件。満たしても目標どおりになるとは限らない）
+  # 修正前（1次元の式。1本の直線上の長さの保存しか考えていなかった）:
+  #     p * s_e + (1 - p) * s_s = 1   ->   p = (1 - s_s) / (s_e - s_s)
+  （修正: 直線をやめ、この式を s_e について解いたものでそのまま決める。上限・下限なし）
+      s_e = sqrt( (1 - (1 - p) * s_s^2) / p )
+  例（s_s=0.5）: p=0.012 -> 7.92,  p=0.2 -> 2.00,  p=0.303 -> 1.65,  p=0.737 -> 1.13,  p=1 -> 1.00
+  p が小さいほど拡大率は大きくなり、p -> 0 で際限なく大きくなる。
+  p = 0（拡大領域なし）のときは拡大するノードがないので拡大率は使われない。1.0 を返す。
+  # 修正前（直線で決めていた）:
+  #   この式で、基準の拡大率 s_base（= --scale-expand）と下限 s_min が釣り合う p を求め、
+  #   2点 (p_base, s_base), (p_hi, s_min) を通る直線で拡大率を決める。
+  #   範囲外は s_min（p が大きい側）と s_max（p が小さい側）で頭打ちにする。
+  #   例: s_base=2.0, s_s=0.5, s_min=1.2 -> p_base=1/3, p_hi=0.714（p = 0 で約 2.70）
+  固定値はないので、データセットを分析してパラメータを決める必要はない。
+  --adaptive-expand のときは --scale-expand は使わない（縮小率 --scale-shrink だけを使う）。
   縮小率 s_s は固定。行列（LU 分解）は倍率に依存しないので、画像ごとに倍率を変えても使い回せる。
 
 nonuniform_resize(..., name=名前, show_img=True) とすると、メッシュの可視化を
@@ -28,7 +40,7 @@ poisson_asap_warp.DEBUG_DIR（debug_mesh/）に {名前}_mesh.png として保�
 動作確認 / make_deformed_dataset.py のデバッグ用（projects/Edge_poisson_asap/ で実行）:
     python -m edge_poisson_asap.poisson_asap_image --image 画像 [画像 ...] \
         [--scale-expand 2.0 --scale-shrink 0.5 --w-target 1.0 --w-asap 1.0 --thresh 0.5]
-        [--adaptive-expand --expand-min 1.2 --expand-max 3.0]   # 画像ごとの拡大率（変更: 追加）
+        [--adaptive-expand]   # 画像ごとの拡大率（変更: 追加。修正: --expand-min, --expand-max は廃止）
   --image には画像ファイルかフォルダを1つ以上指定する（フォルダなら中の画像を名前順に --limit 枚）。
   変形の強さ（--scale-expand など）は make_deformed_dataset.py と同じ引数・同じ既定値にしてあるので、
   データセットを作る前に、使う設定での変形・メッシュ・裏返りを数枚で下見するのに使える。
@@ -111,34 +123,67 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
 # ===========================================================================
 # （変更: 追加）画像ごとの拡大率
 # ===========================================================================
+# 修正前（1次元の式）:
+# def balanced_ratio(scale_expand, scale_shrink):
+#     """
+#     拡大率 scale_expand・縮小率 scale_shrink のとき、目標が矛盾しない拡大領域の割合 p。
+#       p * s_e + (1 - p) * s_s = 1  を p について解いたもの
+#     例: (2.0, 0.5) -> 1/3,  (1.2, 0.5) -> 0.714,  (3.0, 0.5) -> 0.2
+#     """
+#     return (1.0 - scale_shrink) / (scale_expand - scale_shrink)
+
+
 def balanced_ratio(scale_expand, scale_shrink):
     """
-    拡大率 scale_expand・縮小率 scale_shrink のとき、目標が矛盾しない拡大領域の割合 p。
-      p * s_e + (1 - p) * s_s = 1  を p について解いたもの
-    例: (2.0, 0.5) -> 1/3,  (1.2, 0.5) -> 0.714,  (3.0, 0.5) -> 0.2
+    （修正: 2次元の面積の保存に変更）
+    拡大率 scale_expand・縮小率 scale_shrink のとき、全体の面積が保たれる拡大領域の割合 p。
+      p * s_e^2 + (1 - p) * s_s^2 = 1  を p について解いたもの
+      （セルは縦横とも同じ倍率になると考えるので、面積の倍率は倍率の2乗）
+    例: (2.0, 0.5) -> 0.2,  (1.2, 0.5) -> 0.630,  (3.0, 0.5) -> 0.0857
     """
-    return (1.0 - scale_shrink) / (scale_expand - scale_shrink)
+    return (1.0 - scale_shrink ** 2) / (scale_expand ** 2 - scale_shrink ** 2)
 
 
-def adaptive_scale_expand(p, scale_base=2.0, scale_shrink=0.5, scale_min=1.2, scale_max=3.0):
+# 修正前（2点を通る直線を上限・下限で切り詰めていた）:
+# def adaptive_scale_expand(p, scale_base=2.0, scale_shrink=0.5, scale_min=1.2, scale_max=3.0):
+#     """
+#     拡大領域の割合 p（0〜1）から、その画像の拡大率を決める。
+#       p_base = balanced_ratio(scale_base, scale_shrink)  基準の拡大率が釣り合う割合
+#       p_hi   = balanced_ratio(scale_min,  scale_shrink)  下限の拡大率が釣り合う割合
+#       2点 (p_base, scale_base), (p_hi, scale_min) を通る直線を
+#       [scale_min, scale_max] の範囲に切り詰める
+#     p が小さい（拡大領域が狭い）ほど大きく拡大する。
+#     scale_base: 基準の拡大率（--scale-expand）
+#     scale_min, scale_max: 拡大率の下限・上限
+#     """
+#     if not (scale_shrink < 1.0 < scale_min < scale_base <= scale_max):
+#         raise ValueError("縮小率 < 1 < 下限 < 基準 <= 上限 である必要があります"
+#                          f"（縮小 {scale_shrink}, 下限 {scale_min}, 基準 {scale_base}, 上限 {scale_max}）")
+#     p_base = balanced_ratio(scale_base, scale_shrink)
+#     p_hi = balanced_ratio(scale_min, scale_shrink)
+#     slope = (scale_base - scale_min) / (p_hi - p_base)   # p が 1 増えたときの拡大率の減り方
+#     s = scale_base + slope * (p_base - p)
+#     return float(np.clip(s, scale_min, scale_max))
+
+
+def adaptive_scale_expand(p, scale_shrink=0.5):
     """
+    （修正: 面積の保存の式そのもので決める。上限・下限なし）
     拡大領域の割合 p（0〜1）から、その画像の拡大率を決める。
-      p_base = balanced_ratio(scale_base, scale_shrink)  基準の拡大率が釣り合う割合
-      p_hi   = balanced_ratio(scale_min,  scale_shrink)  下限の拡大率が釣り合う割合
-      2点 (p_base, scale_base), (p_hi, scale_min) を通る直線を
-      [scale_min, scale_max] の範囲に切り詰める
-    p が小さい（拡大領域が狭い）ほど大きく拡大する。
-    scale_base: 基準の拡大率（--scale-expand）
-    scale_min, scale_max: 拡大率の下限・上限
+      p * s_e^2 + (1 - p) * s_s^2 = 1  を s_e について解いたもの
+      s_e = sqrt( (1 - (1 - p) * s_s^2) / p )
+    p が小さい（拡大領域が狭い）ほど大きく拡大する。p = 1 で 1.0。
+    p: 拡大領域の割合（expand_ratio の値）
+    scale_shrink: 縮小率 s_s（--scale-shrink）。0 < s_s < 1
+    Returns: 拡大率。p = 0 のときは拡大するノードがなく値は使われないので 1.0
     """
-    if not (scale_shrink < 1.0 < scale_min < scale_base <= scale_max):
-        raise ValueError("縮小率 < 1 < 下限 < 基準 <= 上限 である必要があります"
-                         f"（縮小 {scale_shrink}, 下限 {scale_min}, 基準 {scale_base}, 上限 {scale_max}）")
-    p_base = balanced_ratio(scale_base, scale_shrink)
-    p_hi = balanced_ratio(scale_min, scale_shrink)
-    slope = (scale_base - scale_min) / (p_hi - p_base)   # p が 1 増えたときの拡大率の減り方
-    s = scale_base + slope * (p_base - p)
-    return float(np.clip(s, scale_min, scale_max))
+    if not (0.0 < scale_shrink < 1.0):
+        raise ValueError(f"縮小率は 0 より大きく 1 より小さい必要があります（縮小 {scale_shrink}）")
+    if not (0.0 <= p <= 1.0):
+        raise ValueError(f"拡大領域の割合 p は 0〜1 である必要があります（p {p}）")
+    if p == 0.0:
+        return 1.0
+    return float(np.sqrt((1.0 - (1.0 - p) * scale_shrink ** 2) / p))
 
 
 def expand_ratio(region_map):
@@ -209,21 +254,23 @@ def save_comparison(path, img, region_map, uniform, warped):
 def add_adaptive_args(parser):
     """
     （変更: 追加）画像ごとの拡大率の引数。make_deformed_dataset.py でも同じものを使う。
-    基準の拡大率は --scale-expand をそのまま使う。
+    （修正: 拡大率は面積の保存の式から決めるので、--scale-expand は使わない）
     """
     parser.add_argument("--adaptive-expand", action="store_true",
-                        help="拡大領域の割合に応じて、画像ごとに拡大率を変える（基準は --scale-expand）")
-    parser.add_argument("--expand-min", type=float, default=1.2,
-                        help="画像ごとの拡大率の下限（--adaptive-expand のとき。既定 1.2）")
-    parser.add_argument("--expand-max", type=float, default=3.0,
-                        help="画像ごとの拡大率の上限（--adaptive-expand のとき。既定 3.0）")
+                        help="拡大領域の割合に応じて、画像ごとに拡大率を変える（面積の保存の式。--scale-expand は使わない）")
+    # 修正前（上限・下限は廃止）:
+    # parser.add_argument("--expand-min", type=float, default=1.2,
+    #                     help="画像ごとの拡大率の下限（--adaptive-expand のとき。既定 1.2）")
+    # parser.add_argument("--expand-max", type=float, default=3.0,
+    #                     help="画像ごとの拡大率の上限（--adaptive-expand のとき。既定 3.0）")
 
 
 def decide_scale_expand(args_or_cfg, region_map):
     """
     （変更: 追加）この画像で使う拡大率と、拡大領域の割合 p を返す。
     args_or_cfg: argparse の結果（属性）または cfg の dict。
-      adaptive_expand, scale_expand, scale_shrink, expand_min, expand_max を読む
+      adaptive_expand, scale_expand, scale_shrink を読む
+      （修正: expand_min, expand_max は読まない）
     --adaptive-expand がなければ、これまでどおり --scale-expand をそのまま使う。
     Returns: (拡大率, p)
     """
@@ -232,20 +279,38 @@ def decide_scale_expand(args_or_cfg, region_map):
     p = expand_ratio(region_map)
     if not get("adaptive_expand"):
         return get("scale_expand"), p
-    s = adaptive_scale_expand(p, get("scale_expand"), get("scale_shrink"),
-                              get("expand_min"), get("expand_max"))
+    # 修正前:
+    # s = adaptive_scale_expand(p, get("scale_expand"), get("scale_shrink"),
+    #                           get("expand_min"), get("expand_max"))
+    s = adaptive_scale_expand(p, get("scale_shrink"))
     return s, p
 
 
-def describe_adaptive(scale_base, scale_shrink, scale_min, scale_max):
-    """（変更: 追加）ルールの設定を1行で表す（ログの最初に出す用）"""
-    p_base = balanced_ratio(scale_base, scale_shrink)
-    p_hi = balanced_ratio(scale_min, scale_shrink)
-    p_max = p_base - (scale_max - scale_base) * (p_hi - p_base) / (scale_base - scale_min)
-    return (f"画像ごとの拡大率: 拡大領域 {p_base * 100:.1f}% で {scale_base}, "
-            f"{p_hi * 100:.1f}% 以上で {scale_min}（下限）, "
-            f"上限 {scale_max}（{max(p_max, 0) * 100:.1f}% 以下"
-            + ("。割合 0 でも届かない" if p_max < 0 else "") + "）")
+# 修正前（直線のルールの説明）:
+# def describe_adaptive(scale_base, scale_shrink, scale_min, scale_max):
+#     """（変更: 追加）ルールの設定を1行で表す（ログの最初に出す用）"""
+#     p_base = balanced_ratio(scale_base, scale_shrink)
+#     p_hi = balanced_ratio(scale_min, scale_shrink)
+#     p_max = p_base - (scale_max - scale_base) * (p_hi - p_base) / (scale_base - scale_min)
+#     return (f"画像ごとの拡大率: 拡大領域 {p_base * 100:.1f}% で {scale_base}, "
+#             f"{p_hi * 100:.1f}% 以上で {scale_min}（下限）, "
+#             f"上限 {scale_max}（{max(p_max, 0) * 100:.1f}% 以下"
+#             + ("。割合 0 でも届かない" if p_max < 0 else "") + "）")
+
+
+# 修正: ログに例として出す拡大領域の割合
+DESCRIBE_RATIOS = (0.05, 0.1, 0.2, 0.3, 0.5, 0.7)
+
+
+def describe_adaptive(scale_shrink):
+    """
+    （修正: 面積の保存の式に合わせて書き直し）ルールの設定を1行で表す（ログの最初に出す用）。
+    scale_shrink: 縮小率 s_s（--scale-shrink）
+    """
+    examples = ", ".join(f"{p * 100:.0f}% -> {adaptive_scale_expand(p, scale_shrink):.2f}"
+                         for p in DESCRIBE_RATIOS)
+    return (f"画像ごとの拡大率: s_e = sqrt((1 - (1 - p) * {scale_shrink}^2) / p)（上限・下限なし）。"
+            f"例: {examples}")
 
 
 # 変更: 拡大率の分布を区間ごとの枚数で出すときの区間の幅
@@ -276,14 +341,15 @@ def print_scale_summary(scales, args):
     """
     （変更: 追加）目標の拡大率の分布を出す。make_deformed_dataset.py とこのファイルのテストで共通。
     scales: 画像ごとの目標の拡大率
-    args  : adaptive_expand, expand_min, expand_max を持つもの（argparse の結果）
+    args  : 修正: 使わなくなった（呼び出し側を変えずに済むよう引数は残している）
     """
     s_all = np.asarray(scales, dtype=float)
     print_distribution("目標の拡大率", s_all, bin_width=SCALE_BIN_WIDTH)
-    if args.adaptive_expand:
-        # 下限・上限で頭打ちになった画像の数（ルールの範囲が合っているかの目安）
-        print(f"    下限 {args.expand_min} の画像: {int(np.sum(s_all <= args.expand_min))} 枚, "
-              f"上限 {args.expand_max} の画像: {int(np.sum(s_all >= args.expand_max))} 枚")
+    # 修正前（上限・下限は廃止したので、頭打ちの枚数は出さない）:
+    # if args.adaptive_expand:
+    #     # 下限・上限で頭打ちになった画像の数（ルールの範囲が合っているかの目安）
+    #     print(f"    下限 {args.expand_min} の画像: {int(np.sum(s_all <= args.expand_min))} 枚, "
+    #           f"上限 {args.expand_max} の画像: {int(np.sum(s_all >= args.expand_max))} 枚")
 
 
 def parse_args():
@@ -330,8 +396,10 @@ def main():
           f"w_target={args.w_target}, w_asap={args.w_asap}")
     # 変更: 画像ごとの拡大率を使うときは、ルールの中身も出す
     if args.adaptive_expand:
-        print(describe_adaptive(args.scale_expand, args.scale_shrink,
-                                args.expand_min, args.expand_max))
+        # 修正前:
+        # print(describe_adaptive(args.scale_expand, args.scale_shrink,
+        #                         args.expand_min, args.expand_max))
+        print(describe_adaptive(args.scale_shrink))
 
     files = collect_images(args.image, args.limit)
     if not files:

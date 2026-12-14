@@ -31,15 +31,19 @@
 
 【変更（画像ごとの拡大率）】
   - --adaptive-expand を付けると、拡大領域の割合に応じて画像ごとに拡大率を変える
-    （ルールは poisson_asap_image.adaptive_scale_expand。基準は --scale-expand、
-      下限・上限は --expand-min, --expand-max。縮小率 --scale-shrink は固定）
+    （ルールは poisson_asap_image.adaptive_scale_expand。縮小率 --scale-shrink は固定）
+    （修正: 面積の保存の式 s_e = sqrt((1 - (1 - p) * s_s^2) / p) でそのまま決める。
+      --scale-expand は使わず、上限・下限（--expand-min, --expand-max）は廃止）
+    # 修正前: 基準は --scale-expand、下限・上限は --expand-min, --expand-max
     付けなければ、これまでどおり全画像 --scale-expand。
   - annotations.json の各画像情報に、使った拡大率 scale_expand と拡大領域の割合 expand_ratio を残す
     （image_id で calc_magnification の結果とつなげて、達成された拡大率を確認するため）
   - ログの最後に、画像ごとの拡大率の分布（最小・平均・中央値・最大）を出す
   使い方の例:
-    python tools/make_deformed_dataset.py ... --scale-expand 2.0 --scale-shrink 0.5 \
-        --adaptive-expand --expand-min 1.2 --expand-max 3.0
+    python tools/make_deformed_dataset.py ... --scale-shrink 0.5 --adaptive-expand
+    # 修正前:
+    # python tools/make_deformed_dataset.py ... --scale-expand 2.0 --scale-shrink 0.5 \
+    #     --adaptive-expand --expand-min 1.2 --expand-max 3.0
 
 【変更（拡大率の記録）】
   - 画面に出す内容を {out-dir}/make_dataset.log にも書く（追記。3段階マップのブランチと同じ仕組み）
@@ -226,8 +230,9 @@ def parse_args():
     parser.add_argument("--scale-shrink", type=float, default=0.5)
     parser.add_argument("--w-target", type=float, default=1.0)
     parser.add_argument("--w-asap", type=float, default=1.0)
-    # 変更: 画像ごとの拡大率（--adaptive-expand, --expand-min, --expand-max）。
+    # 変更: 画像ごとの拡大率（--adaptive-expand）。
     #       poisson_asap_image.py のデバッグ用と同じ引数・既定値
+    #       （修正: --expand-min, --expand-max は廃止）
     add_adaptive_args(parser)
     # 正解ボックスの作り方（--bbox-mode, --bbox-n-per-side）。正解を作る側なので既定値を持たせる
     add_box_args(parser, from_settings=False)
@@ -249,8 +254,10 @@ def main():
     print(f"正解ボックスの作り方: mode={args.bbox_mode}, n_per_side={args.bbox_n_per_side}")
     # 変更: 拡大率の決め方を最初に出す（ルールの設定に誤りがあればここで止まる）
     if args.adaptive_expand:
-        print(describe_adaptive(args.scale_expand, args.scale_shrink,
-                                args.expand_min, args.expand_max))
+        # 修正前:
+        # print(describe_adaptive(args.scale_expand, args.scale_shrink,
+        #                         args.expand_min, args.expand_max))
+        print(describe_adaptive(args.scale_shrink))
     else:
         print(f"拡大率: 全画像 {args.scale_expand}（固定）")
 
@@ -270,7 +277,8 @@ def main():
            "w_asap": args.w_asap, "save_mesh": args.save_mesh,
            # 変更: 画像ごとの拡大率の設定
            "adaptive_expand": args.adaptive_expand,
-           "expand_min": args.expand_min, "expand_max": args.expand_max,
+           # 修正前（上限・下限は廃止）:
+           # "expand_min": args.expand_min, "expand_max": args.expand_max,
            "bbox_mode": args.bbox_mode, "bbox_n_per_side": args.bbox_n_per_side}
 
     new_images, new_anns, logs = [], [], []
