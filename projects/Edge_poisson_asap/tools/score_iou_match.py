@@ -9,6 +9,10 @@
   - どの GT とも重ならない検出（IoU = 0）は相手なしとして残す
 サイズ区分は相手の GT の面積（json の area）で COCO の境界（32², 96²）を使う。
 変形後の座標の正解で IoU を測るときも、load_gt の size_gt_path で面積だけ元画像のものにできる。
+  size_gt_path に "settings"（SIZE_GT_FROM_SETTINGS）を渡すと、正解 json と同じフォルダの settings.json の
+  "ann"（変形後のデータセットを作ったときの元画像の正解）を使う（2026/12 追加）。
+  面積をつなぐときは、同じアノテーション id の画像 id・クラスが同じかも確認し、
+  別のデータセットの正解なら止まる（eval_common.replace_area_by_id）。
 件数表（検出枠数・クラス正解/不正解・IoU 閾値での内訳・IoU の平均と中央値を、
 「全検出 / スコアで絞った版」×「all / small / medium / large」ごとに）の数え上げもここで行う
 （summary_block, build_summaries。表示と CSV 保存はメイン側）。
@@ -26,7 +30,11 @@ from collections import defaultdict
 import numpy as np
 
 from eval_common import (MEDIUM_MAX_AREA, SIZE_LARGE, SIZE_MEDIUM, SIZE_NONE,  # noqa: F401
-                         SIZE_SMALL, SMALL_MAX_AREA, iou_matrix, replace_area_by_id, size_category)
+                         SIZE_SMALL, SMALL_MAX_AREA, iou_matrix, replace_area_by_id, resolve_gt_orig,
+                         size_category)
+
+# load_gt の size_gt_path にこれを渡すと、元画像の正解を settings.json から決める
+SIZE_GT_FROM_SETTINGS = "settings"
 
 # サイズ区分の番号 → 表示名
 SIZE_NAMES = {SIZE_SMALL: "small", SIZE_MEDIUM: "medium",
@@ -65,7 +73,11 @@ def load_gt(gt_path, size_gt_path=None):
     size_gt_path: サイズ区分に使う面積を別の json から取るときに指定する（省略時は gt_path の面積）。
                   変形後の座標の正解で IoU を測るときに、サイズ区分は元画像の面積のままにするため。
                   2つの json はアノテーション id で対応させる（変形後の json は元の id を残している）
+                  "settings" を渡すと、gt_path と同じフォルダ（変形後のデータセット）の settings.json の
+                  "ann" を使う（見つからなければ ValueError）
     """
+    if size_gt_path == SIZE_GT_FROM_SETTINGS:
+        size_gt_path = resolve_gt_orig(os.path.dirname(gt_path) or ".")
     with open(gt_path) as f:
         anns = json.load(f)["annotations"]
     if size_gt_path is not None and os.path.abspath(size_gt_path) != os.path.abspath(gt_path):

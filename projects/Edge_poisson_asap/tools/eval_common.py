@@ -9,6 +9,9 @@
   iou_matrix         ← mislocalized_cases.iou_matrix / score_iou_match.iou_matrix
   replace_area_by_id ← score_iou_match.load_gt と eval_deformed_orig_sizes.load_gt_with_orig_area の
                        「面積だけ元の正解のものにする」部分
+                       （2026/12: 対応するアノテーションの画像 id・クラスが同じかの確認を追加。
+                         別のデータセットの正解を渡したときに止めるため）
+  resolve_gt_orig    ← 元画像の正解の場所を、変形後のデータセットの settings.json から決める（2026/12 追加）
   text_width         ← mislocalized_cases.text_width / plot_score_iou._pad の幅の数え方
 
 置き場所: projects/Edge_poisson_asap/tools/eval_common.py
@@ -16,6 +19,7 @@
 動作確認: python projects/Edge_poisson_asap/tools/eval_common.py
 """
 import json
+import os
 import unicodedata
 from collections import defaultdict
 
@@ -51,13 +55,72 @@ def replace_area_by_id(anns, area_json_path):
     アノテーション（dict のリスト）の area だけを、別の正解 json の area に置き換えた新しいリストを返す。
     箱は anns の座標のまま。変形後の座標の正解で IoU を測りつつ、サイズ区分は元画像の面積にするときに使う。
     2つの json はアノテーション id で対応させる（make_deformed_dataset.py は id を変えない）。
+    id だけでは、別のデータセットの正解を渡しても（id が連番なら）エラーにならず、
+    関係ない物体の面積が付いてしまう。そのため、同じ id のアノテーションの
+    画像 id（image_id）とクラス（category_id）が同じかも確認し、違えば止める。
     """
-    area_by_id = {a["id"]: a["area"] for a in load_json(area_json_path)["annotations"]}
-    missing = [a["id"] for a in anns if a["id"] not in area_by_id]
+    orig_by_id = {a["id"]: a for a in load_json(area_json_path)["annotations"]}
+    missing = [a["id"] for a in anns if a["id"] not in orig_by_id]
     if missing:
         raise KeyError(f"{area_json_path} にないアノテーション id が {len(missing)} 個あります"
-                       f"（例: {missing[:5]}）")
-    return [{**a, "area": area_by_id[a["id"]]} for a in anns]
+                       f"（例: {missing[:5]}）。別のデータセットの正解を渡していないか確認してください")
+    # 同じ id なのに画像 id かクラスが違うものを探す（どちらかの json にキーがなければ確認しない）
+    mismatched = []
+    for a in anns:
+        o = orig_by_id[a["id"]]
+        for key in ("image_id", "category_id"):
+            if key in a and key in o and a[key] != o[key]:
+                mismatched.append((a["id"], key, a[key], o[key]))
+                break
+    if mismatched:
+        examples = ", ".join(f"id {i}: {k} {v1} / {v2}" for i, k, v1, v2 in mismatched[:3])
+        raise ValueError(f"{area_json_path} と、アノテーション id は同じでも画像 id かクラスが違うものが "
+                         f"{len(mismatched)} 個あります（例: {examples}）。"
+                         "別のデータセットの正解を渡していないか、どちらかの json を作り直していないか確認してください")
+    return [{**a, "area": orig_by_id[a["id"]]["area"]} for a in anns]
+
+
+# ===========================================================================
+# 元画像の正解の場所（変形後のデータセットの settings.json から決める）
+# ===========================================================================
+def gt_orig_from_settings(warp_dir):
+    """
+    変形後のデータセット（make_deformed_dataset.py の --out-dir）の settings.json から、
+    作成に使った元画像の正解（"ann"）の場所を返す。分からなければ None。
+    settings.json の "ann" と "out_dir" は作成時の作業フォルダからの相対パスなので、
+    「out_dir から見た ann の位置」を warp_dir に当てはめて、今の場所を求める。
+    """
+    path = os.path.join(warp_dir, "settings.json")
+    if not os.path.exists(path):
+        return None
+    settings = load_json(path)
+    ann, out_dir = settings.get("ann"), settings.get("out_dir")
+    if ann is None:
+        return None
+    if os.path.isabs(ann) or out_dir is None:
+        return os.path.normpath(ann)
+    return os.path.normpath(os.path.join(warp_dir, os.path.relpath(ann, out_dir)))
+
+
+def resolve_gt_orig(warp_dir, gt_orig=None):
+    """
+    元画像の正解の場所を決めて返す。
+      gt_orig を渡したとき : それを使う（settings.json の値と違えば注意を表示する）
+      渡さないとき         : settings.json の "ann" を使う（見つからなければ ValueError）
+    """
+    from_settings = gt_orig_from_settings(warp_dir)
+    if gt_orig is not None:
+        if from_settings is not None and os.path.abspath(gt_orig) != os.path.abspath(from_settings):
+            print(f"注意: 指定した元画像の正解 {gt_orig} は、settings.json の値 {from_settings} と違います")
+        print(f"元画像の正解: {gt_orig}（指定）")
+        return gt_orig
+    if from_settings is None:
+        raise ValueError(f"{warp_dir}/settings.json から元画像の正解が分かりません。--gt-orig で指定してください")
+    if not os.path.exists(from_settings):
+        raise ValueError(f"settings.json の元画像の正解 {from_settings} が見つかりません"
+                         "（データの場所を移した可能性があります）。--gt-orig で指定してください")
+    print(f"元画像の正解: {from_settings}（settings.json から）")
+    return from_settings
 
 
 # ===========================================================================
@@ -116,9 +179,25 @@ if __name__ == "__main__":
         == {1: 2, 2: 1}
     assert text_width("ab") == 2 and text_width("あい") == 4
     # 面積の置き換え: 箱はそのまま、area だけ別の json のものになる
-    path = os.path.join(tempfile.mkdtemp(), "orig.json")
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "orig.json")
     with open(path, "w") as f:
-        json.dump({"annotations": [{"id": 5, "area": 400.0}]}, f)
-    out = replace_area_by_id([{"id": 5, "bbox": [0, 0, 10, 10], "area": 100.0}], path)
-    assert out == [{"id": 5, "bbox": [0, 0, 10, 10], "area": 400.0}]
+        json.dump({"annotations": [{"id": 5, "image_id": 1, "category_id": 2, "area": 400.0}]}, f)
+    ann = {"id": 5, "image_id": 1, "category_id": 2, "bbox": [0, 0, 10, 10], "area": 100.0}
+    out = replace_area_by_id([ann], path)
+    assert out == [{**ann, "area": 400.0}]
+    # 別のデータセット（同じ id でもクラスが違う）なら止まる
+    try:
+        replace_area_by_id([{**ann, "category_id": 3}], path)
+        raise AssertionError("止まるはず")
+    except ValueError:
+        pass
+    # settings.json から元画像の正解の場所を求める（作成時は ../../ から始まる相対パス）
+    warp = os.path.join(tmp, "data_ann", "DS_warp", "val")
+    os.makedirs(warp)
+    os.makedirs(os.path.join(tmp, "data_ann", "DS"))
+    open(os.path.join(tmp, "data_ann", "DS", "my_val.json"), "w").write("{}")
+    with open(os.path.join(warp, "settings.json"), "w") as f:
+        json.dump({"ann": "../../data_ann/DS/my_val.json", "out_dir": "../../data_ann/DS_warp/val"}, f)
+    assert resolve_gt_orig(warp) == os.path.join(tmp, "data_ann", "DS", "my_val.json")
     print("OK")

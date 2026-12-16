@@ -14,6 +14,8 @@
   - サイズ区分（small / medium / large）は --area-mode で選ぶ
       orig     : 元画像の面積（一様縮小とサイズ区分をそろえて比べたいとき。既定）
                    正解     : 元の正解（my_val.json）の area をアノテーション id でつないで置き換える
+                              （同じ id の画像 id・クラスが違えば、別のデータセットの正解として止まる）
+                              元の正解は --gt-orig を省略すると <warp-dir>/settings.json の "ann" を使う
                    検出結果 : 元座標に戻した箱の面積を使う。どの正解にも当たらなかった検出は、
                               COCO の評価では検出自身の面積で「その区分の評価に入れるか」を決めるため、これもそろえる
                               推論したとき → 逆写像で元座標に戻した箱（OriginalCoordsCocoMetric と同じ方式）
@@ -30,18 +32,18 @@
   （2>&1 でエラーも同じ .log に残す。tee の保存先のフォルダは先に作っておく）
 
   # 推論して評価する（サイズ区分は元画像の面積）。検出結果は保存しておき、次からは読み込みで済ませる
+  # （元画像の正解は settings.json から決まるので --gt-orig は省略。別のものを使うときだけ指定する）
   mkdir -p $OUT/deformed_eval
   PYTHONPATH=projects/Edge_poisson_asap:$PYTHONPATH python projects/Edge_poisson_asap/tools/eval_deformed_orig_sizes.py \
     --warp-dir data_ann/VisDrone_poisson_asap_mean3_3-05/val \
-    --gt-orig data_ann/VisDrone/my_val.json \
     --config projects/Edge_poisson_asap/configs/yolox_tiny_visdrone_poisson_asap_mean3_3-05.py \
     --checkpoint work_dirs/yolox_tiny_visdrone_poisson_asap_mean3_3-05/epoch_50.pth \
     --score-thr 0.01 --save-pred-dir work_dirs/eval_visdrone_poisson_asap_mean3_3-05/deformed_eval\
     2>&1 | tee work_dirs/eval_visdrone_poisson_asap_mean3_3-05/deformed_eval/eval_orig_sizes.log
-
+  
+  mkdir -p $OUT/deformed_eval
   PYTHONPATH=projects/Edge_poisson_asap:$PYTHONPATH python projects/Edge_poisson_asap/tools/eval_deformed_orig_sizes.py \
         --warp-dir data_ann/VisDrone_poisson_asap_mean3_2-05adapt/val \
-        --gt-orig data_ann/VisDrone/my_val.json \
         --config $CFG \
         --checkpoint $CKPT \
         --score-thr 0.01 --save-pred-dir $OUT/deformed_eval \
@@ -64,7 +66,7 @@ from pycocotools.cocoeval import COCOeval
 
 from deformed_predict import (label_to_cat_from_model, load_model, load_pred_deformed, make_label2cat,
                               print_settings, run_detection, save_preds)
-from eval_common import load_json, replace_area_by_id, text_width
+from eval_common import load_json, replace_area_by_id, resolve_gt_orig, text_width
 
 # クラス別の表の列: (列名, IoU の閾値の番号（None = 0.50:0.95 の平均）, 面積の区分の番号)
 # COCOeval の precision の並び: IoU 0.50, 0.55, ..., 0.95 / 面積 all, small, medium, large
@@ -182,8 +184,10 @@ def parse_args():
     p.add_argument("--gt-deformed", default=None,
                    help="非一様縮小後の座標の正解（省略すると <warp-dir>/annotations.json）")
     p.add_argument("--area-mode", choices=["orig", "deformed"], default="orig",
-                   help="サイズ区分に使う面積。orig=元画像（--gt-orig が必要）、deformed=変形後のまま")
-    p.add_argument("--gt-orig", default=None, help="元画像の座標の正解（--area-mode orig で正解の面積に使う）")
+                   help="サイズ区分に使う面積。orig=元画像、deformed=変形後のまま")
+    p.add_argument("--gt-orig", default=None,
+                   help="元画像の座標の正解（--area-mode orig で正解の面積に使う。"
+                        "省略すると <warp-dir>/settings.json の \"ann\"）")
     # 検出結果を推論で作るとき
     p.add_argument("--config", default=None, help="mmdet の設定ファイル（推論するとき）")
     p.add_argument("--checkpoint", default=None, help="学習済みの重み（推論するとき）")
@@ -210,10 +214,13 @@ def parse_args():
     if use_infer and (args.config is None or args.checkpoint is None):
         p.error("推論するときは --config と --checkpoint の両方が必要です")
     if args.area_mode == "orig":
-        if args.gt_orig is None:
-            p.error("--area-mode orig には --gt-orig が必要です")
         if not use_infer and args.pred_orig is None:
             p.error("読み込みで --area-mode orig にするときは --pred-orig が必要です")
+        # 元画像の正解: 指定がなければ settings.json の "ann"（見つからなければここで止める）
+        try:
+            args.gt_orig = resolve_gt_orig(args.warp_dir, args.gt_orig)
+        except ValueError as e:
+            p.error(str(e))
     return args, use_infer
 
 
