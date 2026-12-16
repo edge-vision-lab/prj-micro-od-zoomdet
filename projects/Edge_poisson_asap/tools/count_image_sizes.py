@@ -5,7 +5,7 @@
   python count_image_sizes.py <画像フォルダ> [<画像フォルダ> ...] [--target 640x480] [--csv out.csv]
 
 例:
-  python project/Edge_poisson_asap/tools/count_image_sizes.py /data/VisDrone2019-DET-train/images /data/VisDrone2019-DET-val/images
+  python projects/Edge_poisson_asap/tools/count_image_sizes.py data/VisDrone/VisDrone2019-DET-train/images data/VisDrone/VisDrone2019-DET-val/images
 
 出力:
   - フォルダごと / 全体の (幅, 高さ) ごとの枚数と割合
