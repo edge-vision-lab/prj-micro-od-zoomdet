@@ -25,6 +25,13 @@
 項目は「検出枠数・クラス正解/不正解・IoU 閾値での内訳・クラス正解の IoU の平均と中央値」で、
 「全検出 / score>=t（--summary-score-thrs）」×「all / small / medium / large」ごとに出す。
 相手なし（IoU = 0）の検出はサイズが決まらないので all にだけ入る。
+サイズ区分の面積（--size-gt）は、省略すると次のように決まる（2026/12 変更）:
+  --gt のフォルダに settings.json がある（= 変形後のデータセットの正解で測る）
+      → settings.json の "ann"（変形後のデータセットを作ったときの元画像の正解）の面積
+  ない（= 元画像の正解で測る） → --gt の面積のまま
+  変形後の面積のままにしたいときは --size-gt deformed。どの正解を使ったかは画面に出る。
+  元画像の正解の面積をつなぐときは、アノテーション id ごとに画像 id・クラスが同じかも確認する
+  （別のデータセットの正解を渡すと止まる。eval_common.replace_area_by_id）
 
 置き場所: projects/Edge_poisson_asap/tools/plot_score_iou.py
 使い方（workspace/ で実行）:
@@ -41,16 +48,14 @@
          --gt data_ann/VisDrone/my_val.json \
          --subset match \
          --out-dir work_dirs/score_iou_plots/poisson_asap
-  変形後の座標で測るとき（サイズ区分は元画像の面積のまま）
+  変形後の座標で測るとき（サイズ区分は元画像の面積のまま。元画像の正解は settings.json から決まる）
      ... --pred <変形後の座標の bbox.json（前に (B) deformed で作った pred_deformed.json など）> \
-         --gt data_ann/VisDrone_poisson_asap/val/annotations.json \
-         --size-gt data_ann/VisDrone/my_val.json ...
+         --gt data_ann/VisDrone_poisson_asap/val/annotations.json ...
   (B) 学習重みから、変形後の座標で（サイズ区分は元画像の面積のまま）
      python projects/Edge_poisson_asap/tools/plot_score_iou.py \
          --config projects/Edge_poisson_asap/configs/yolox_tiny_visdrone_poisson_asap.py \
          --checkpoint work_dirs/yolox_tiny_visdrone_poisson_asap_e50/epoch_50.pth \
          --coords deformed --warp-dir data_ann/VisDrone_poisson_asap/val \
-         --size-gt data_ann/VisDrone/my_val.json \
          --score-thr 0.01 --subset all match \
          --out-dir work_dirs/score_iou_plots/poisson_asap_deformed
 """
@@ -62,7 +67,7 @@ import sys
 # tools/ から直接実行しても同じフォルダのモジュールを読み込めるようにする
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS_DIR)
-from eval_common import text_width  # noqa: E402
+from eval_common import gt_orig_from_settings, resolve_gt_orig, text_width  # noqa: E402
 from score_iou_figures import plot_histograms, plot_scatter  # noqa: E402
 from score_iou_match import (SUBSET_ALL, SUBSETS, build_summaries,  # noqa: E402
                              load_dets, load_gt, match_all, select_subset)
@@ -93,7 +98,9 @@ def parse_args():
                    help="IoU を測る正解（例: data_ann/VisDrone/my_val.json）。検出結果と同じ座標系のもの。"
                         "--coords deformed のときだけ省略でき、--warp-dir/annotations.json になる")
     p.add_argument("--size-gt", default=None,
-                   help="サイズ区分の面積を取る正解（省略時は --gt）。変形後の座標で測るときに元画像の json を指定")
+                   help="サイズ区分の面積を取る正解。省略時は、--gt のフォルダに settings.json があれば"
+                        "その \"ann\"（元画像の正解）、なければ --gt。"
+                        "deformed と書くと --gt の面積のまま（変形後の面積）")
     # 図の設定
     p.add_argument("--subset", nargs="+", choices=SUBSETS, default=[SUBSET_ALL],
                    help="図に使うデータ（1つでも複数でも可）。all = 重複を省いた全検出、"
@@ -128,10 +135,21 @@ def parse_args():
         if not deformed:
             p.error("--gt を指定してください（省略できるのは --coords deformed のときだけです）")
         args.gt = os.path.join(args.warp_dir, "annotations.json")   # 変形後の座標の正解
-    if deformed and args.size_gt is None:
-        # 変形後の正解の面積のままだと、一様縮小とサイズ区分がそろわないことを知らせる（止めはしない）
-        print("注意: --size-gt がないので、サイズ区分は変形後の面積で決めます"
-              "（元画像の面積にするなら --size-gt に元の正解を指定）")
+    # サイズ区分の面積を取る正解を決める
+    gt_dir = os.path.dirname(args.gt) or "."
+    if args.size_gt == "deformed":
+        # --gt の面積のまま。変形後の正解なら、一様縮小とサイズ区分がそろわないことを知らせる（止めはしない）
+        args.size_gt = None
+        if gt_orig_from_settings(gt_dir) is not None:
+            print("注意: --size-gt deformed なので、サイズ区分は変形後の面積で決めます")
+    elif args.size_gt is None and gt_orig_from_settings(gt_dir) is None:
+        pass                                           # 元画像の正解で測る: --gt の面積のまま
+    else:
+        # 指定があればそれ、なければ settings.json の "ann"（見つからなければここで止める）
+        try:
+            args.size_gt = resolve_gt_orig(gt_dir, args.size_gt)
+        except ValueError as e:
+            p.error(str(e))
     # 同じ subset を2回書かれても図は1回だけ出す（順番は書かれた順のまま）
     args.subset = list(dict.fromkeys(args.subset))
     return args
