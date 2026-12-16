@@ -31,13 +31,14 @@ def to_uint8(im):
     return ((im - lo) / (hi - lo) * 255).astype(np.uint8)
 
 
-def save_debug_images(name, **images):
+def save_debug_images(name, save_dir=None, **images ):
     """images の各画像を DEBUG_DIR/{name}_{キー名}.png として保存する"""
-    os.makedirs(DEBUG_DIR, exist_ok=True)
+    out_dir = save_dir+ "/debug_region" if save_dir is not None else DEBUG_DIR
+    os.makedirs(out_dir, exist_ok=True)
     for key, im in images.items():
-        cv2.imwrite(os.path.join(DEBUG_DIR, f"{name}_{key}.png"), to_uint8(im))
+        cv2.imwrite(os.path.join(out_dir, f"{name}_{key}.png"), to_uint8(im))
 
-def get_expand_region(img, name, show_img=False):
+def get_expand_region(img, name, show_img=False, save_dir=None):
 
     img_dx = cv2.Sobel(img, cv2.CV_32F, 1, 0, ksize=3)
     img_dx = cv2.cvtColor(img_dx, cv2.COLOR_BGR2GRAY)
@@ -65,6 +66,6 @@ def get_expand_region(img, name, show_img=False):
     img_th = cv2.erode(img_th, kernel, iterations=1)
 
     if show_img:
-        save_debug_images(name, img=img, edge=img_edge, thresh=img_th)
+        save_debug_images(name, img=img, edge=img_edge, thresh=img_th , save_dir=save_dir)
 
     return img_th

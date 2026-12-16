@@ -21,12 +21,15 @@
   - src（元画像上の位置）は一様縮小と同じ対応で決まり、変形によって変わらない。
 
 メッシュの可視化（デバッグ用）
-  build_forward_map(..., name=名前, show_img=True) とすると、DEBUG_DIR（このファイルと
-  同じ場所の debug_mesh/）に次を保存する（make_expand_region と同じ使い方）。
+  build_forward_map(..., name=名前, show_img=True) とすると、保存先に次を保存する
+  （make_expand_region と同じ使い方）。
+  （変更）保存先は save_dir で渡せる。渡さなければこれまでどおり DEBUG_DIR（このファイルと
+  同じ場所の debug_mesh/）。poisson_asap_image.py の動作確認では --out-dir を渡し、
+  確認用の画像をすべて1か所に集める。
     {名前}_mesh.png : ノード種別・変形メッシュ・セルの面積比
     {名前}_fold.png : 裏返った三角形をメッシュ上で赤く塗ったもの
   変形後画像への重ね（{名前}_fold_overlay.png）は画像が要るので、画像側
-  （poisson_asap_image.py）から save_fold_overlay(warped, fmap, 名前) で保存する。
+  （poisson_asap_image.py）から save_fold_overlay(warped, fmap, 名前, save_dir=保存先) で保存する。
 
   裏返り（fold）とは: メッシュの三角形の向きが変形前と逆になった所。
   つまり「上にあった点と下にあった点（左右でも同様）の位置関係が入れ替わった」状態で、
@@ -139,7 +142,7 @@ def count_folds(mesh):
 
 
 # ===========================================================================
-# メッシュの可視化（デバッグ用。show_img=True のときに DEBUG_DIR へ保存）
+# メッシュの可視化（デバッグ用。show_img=True のときに保存。保存先の既定は DEBUG_DIR）
 # ===========================================================================
 def plot_mesh(ax, X, Y, color, label, style='-', step=1):
     """ (N, M) の2次元座標配列から網目を描画するヘルパー（元コードと同じ。step 本おきに描く） """
@@ -330,18 +333,21 @@ class ForwardMap:
 
 def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
                       scale_expand=2.0, scale_shrink=0.5, w_target=1.0, w_asap=1.0,
-                      name=None, show_img=False):
+                      name=None, show_img=False, save_dir=None):
     """
     region_map: get_expand_region(元画像) の出力。元画像と同じ (H, W) の 0/1 マップ（0:縮小, 1:拡大）
     box_size  : 縮小の枠 (幅, 高さ)。既定 800x800
     thresh    : マップ縮小時の閾値（面積平均した割合がこれ以上なら拡大）
     name      : 可視化画像のファイル名に使う名前（None なら "mesh"）
     show_img  : True のとき、メッシュの可視化（{name}_mesh.png）と裏返りの可視化
-                （{name}_fold.png）を DEBUG_DIR に保存する
+                （{name}_fold.png）を保存先に保存する
+    save_dir  : （変更: 追加）可視化の保存先（親ディレクトリ）。None ならこれまでどおり DEBUG_DIR
     使用例:
         region_map = get_expand_region(img)
         fmap = build_forward_map(region_map, box_size=(800, 800))
         fmap = build_forward_map(region_map, name="0000001", show_img=True)   # 可視化も保存
+        # （変更）可視化を指定した場所に保存する場合
+        fmap = build_forward_map(region_map, name="0000001", show_img=True, save_dir="out/")
     """
     in_h, in_w = region_map.shape[:2]
     # 手順2: 枠に収まる縮小後のサイズ（= メッシュのサイズ）を決める
@@ -359,11 +365,13 @@ def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
     n_fold, min_area = count_folds(dst)
     fmap = ForwardMap(in_size=(in_h, in_w), content_size=(out_h, out_w), scale=scale,
                       node_types=node_types, src=src, dst=dst, n_fold=n_fold, min_area=min_area)
-    # デバッグ用: メッシュと裏返りの可視化を DEBUG_DIR に保存する
+    # デバッグ用: メッシュと裏返りの可視化を保存する
     if show_img:
         vis_name = name if name is not None else "mesh"
-        save_mesh_debug(fmap, vis_name)        # ノード種別・変形メッシュ・面積比
-        save_fold_mesh_debug(fmap, vis_name)   # 裏返った三角形を塗ったメッシュ
+        # 変更: 保存先を渡せるようにした（渡さなければ従来どおり DEBUG_DIR）
+        vis_dir = save_dir if save_dir is not None else DEBUG_DIR
+        save_mesh_debug(fmap, vis_name, save_dir=vis_dir)        # ノード種別・変形メッシュ・面積比
+        save_fold_mesh_debug(fmap, vis_name, save_dir=vis_dir)   # 裏返った三角形を塗ったメッシュ
     return fmap
 
 
