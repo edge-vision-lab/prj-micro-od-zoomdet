@@ -3,9 +3,15 @@
 #
 # 実行（workspace/ で）:
 #   python tools/train.py projects/Edge_poisson_asap/configs/yolox_tiny_sds_uniform.py \
-#       --auto-scale-lr --work-dir work_dirs/yolox_tiny_sds_uniform
-#   --auto-scale-lr: 学習率の基準は「8GPU x 8枚 = 64枚」なので、実際のバッチの大きさに
-#                    合わせて学習率を自動で比例させる（1GPU x 8枚なら 1/8 になる）
+#       --work-dir work_dirs/yolox_tiny_sds_uniform
+#   学習率の自動調整（auto-scale-lr）はこの config の auto_scale_lr で有効にしてあるので、
+#   --auto-scale-lr を付けなくてよい（付けても同じ設定を有効にするだけで、二重にはかからない）。
+#   学習率の基準は「8GPU x 8枚 = 64枚」なので、実際のバッチの大きさに合わせて
+#   学習率を自動で比例させる（1GPU x 8枚なら 1/8 になる）
+#
+# 変更（auto-scale-lr を config に書く方針に合わせた）
+#   - auto_scale_lr = dict(enable=True, base_batch_size=64) を追加（付け忘れ防止）
+#   - 上の実行例から --auto-scale-lr を外した
 #
 # yolox_tiny_visdrone_uniform.py からの変更点（それ以外は同じ）
 #   - データセット: VisDrone -> SeaDronesSee ODv2（Kaggle の compressed 版）
@@ -121,10 +127,16 @@ test_evaluator = val_evaluator
 max_epochs = 50
 warmup_epochs = 3         # 最初に学習率を 0 から徐々に上げるエポック数
 val_interval = 10         # 何エポックごとに val で評価するか
-base_lr = 0.01            # 64枚のバッチでの値。--auto-scale-lr で実際のバッチに比例させる
+base_lr = 0.01            # 64枚のバッチでの値。下の auto_scale_lr で実際のバッチに比例させる
 
 train_cfg = dict(max_epochs=max_epochs, val_interval=val_interval)
 optim_wrapper = dict(optimizer=dict(lr=base_lr))
+
+# 変更: 学習率の自動調整を config 側で有効にする（--auto-scale-lr の付け忘れ防止）。
+# base_batch_size は base_lr を決めたときのバッチの大きさ（標準設定の 8GPU x 8枚 = 64）。
+# 実際のバッチ（1GPU x batch_size 8 = 8枚）との比 8/64 = 1/8 が base_lr に掛かる
+auto_scale_lr = dict(enable=True, base_batch_size=64)
+
 param_scheduler = [
     # 最初の warmup_epochs で学習率を 0 から 2次関数的に上げる（1回ごとに更新）
     dict(type='mmdet.QuadraticWarmupLR', by_epoch=True, begin=0, end=warmup_epochs,
