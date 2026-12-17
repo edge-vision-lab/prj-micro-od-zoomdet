@@ -2,7 +2,7 @@
 非一様縮小（ポアソン＋ASAP）したデータセットを事前に作るツール
 
 やること（1枚ごと）
-  1. 元画像を読み、get_expand_region でマップを作る（make_expand_region.py）
+  1. 元画像を読み、get_region_map でマップを作る（中で make_expand_region.get_expand_region を呼ぶ）
   2. nonuniform_resize で非一様縮小した画像（内容サイズ）を作り、PNG で保存する
      （JPEG で保存し直すと圧縮の劣化が加わり、一様縮小と条件がずれるので可逆の PNG にする）
   3. 正解ボックスを順写像で変形後の座標に変換する
@@ -36,6 +36,16 @@
   画像ごとに拡大率を変える処理（--adaptive-expand, --expand-min, --expand-max）と、その記録
   （annotations.json の scale_expand・expand_ratio、per_image.csv、拡大率の分布の表示）を削除した。
   拡大率は全画像 --scale-expand で固定。make_dataset.log はそのまま残す。
+
+【変更（マップを作る画像の大きさ）】
+  - --map-scale を付けると、元画像を「内容サイズ × map_scale」に縮めてからマップを作る
+    （poisson_asap_image.get_region_map。1.0 = 一様縮小した画像と同じ大きさ）。
+    付けなければ、これまでどおり元画像からマップを作る。
+    remap は常に元画像から読み取るので、変わるのはマップ（どこを拡大・縮小するか）だけ。
+  - settings.json に map_scale が残る（引数をすべて残しているため）
+  - 画像ごとにマップを作った大きさを annotations.json の画像情報（map_height, map_width）に残す
+  使い方の例:
+    python tools/make_deformed_dataset.py ... --map-scale 1.0
 """
 import argparse
 import json
@@ -51,8 +61,11 @@ import numpy as np
 # tools/ から実行しても edge_poisson_asap パッケージを読み込めるよう、
 # 1つ上（projects/Edge_poisson_asap/）を import の探索先に加える
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from edge_poisson_asap.make_expand_region import get_expand_region   # noqa: E402
+# 変更: マップは get_expand_region を直接呼ばず、get_region_map 経由で作る
+#       （--map-scale の大きさまで縮めてから get_expand_region を呼ぶ）
 from edge_poisson_asap.poisson_asap_image import nonuniform_resize    # noqa: E402
+from edge_poisson_asap.poisson_asap_image import (add_map_args, describe_map_scale,  # noqa: E402
+                                                  get_region_map)
 from edge_poisson_asap.box_transform import forward_bbox               # noqa: E402
 from edge_poisson_asap.box_method import add_box_args                  # noqa: E402
 
@@ -136,7 +149,8 @@ def process_one(job):
         raise FileNotFoundError(f"画像を読めません: {img_info['file_name']}")
 
     # 1. マップ作成（確認用の画像は保存しない）
-    region_map = get_expand_region(img, stem, show_img=False)
+    #    変更: --map-scale の大きさまで縮めた画像から作る（None なら元画像から。これまでと同じ）
+    region_map = get_region_map(img, tuple(cfg["box"]), cfg["map_scale"], stem, show_img=False)
     # 2. 非一様縮小
     warped, fmap, (map_x, map_y) = nonuniform_resize(
         img, region_map, tuple(cfg["box"]), thresh=cfg["thresh"],
@@ -167,6 +181,8 @@ def process_one(job):
     new_info["height"], new_info["width"] = warped.shape[:2]
     # 元画像の大きさも残しておく（評価で元の座標に戻すときに使う）
     new_info["orig_height"], new_info["orig_width"] = img.shape[:2]
+    # 変更: マップを作った大きさを残す（--map-scale の確認用）
+    new_info["map_height"], new_info["map_width"] = region_map.shape[:2]
     log = {"image_id": img_info["id"], "file_name": img_info["file_name"], "n_fold": fmap.n_fold,
            "n_small": int(sum(1 for a in new_anns if a["bbox"][2] < 1 or a["bbox"][3] < 1))}
     return new_info, new_anns, log
@@ -185,6 +201,8 @@ def parse_args():
     parser.add_argument("--scale-shrink", type=float, default=0.5)
     parser.add_argument("--w-target", type=float, default=1.0)
     parser.add_argument("--w-asap", type=float, default=1.0)
+    # 変更: マップを作る画像の大きさ（--map-scale）。poisson_asap_image.py のデバッグ用と同じ引数
+    add_map_args(parser)
     # 正解ボックスの作り方（--bbox-mode, --bbox-n-per-side）。正解を作る側なので既定値を持たせる
     add_box_args(parser, from_settings=False)
     parser.add_argument("--save-mesh", action="store_true", help="評価用にノード位置を保存（val 用）")
@@ -203,6 +221,7 @@ def main():
     log_path = start_log(args.out_dir)
 
     print(f"正解ボックスの作り方: mode={args.bbox_mode}, n_per_side={args.bbox_n_per_side}")
+    print(describe_map_scale(args.map_scale))   # 変更: マップを作る画像の大きさ
     print(f"拡大率: 全画像 {args.scale_expand}（固定）")
 
     with open(args.ann) as f:
@@ -219,6 +238,8 @@ def main():
            "thresh": args.thresh, "scale_expand": args.scale_expand,
            "scale_shrink": args.scale_shrink, "w_target": args.w_target,
            "w_asap": args.w_asap, "save_mesh": args.save_mesh,
+           # 変更: マップを作る画像の大きさ
+           "map_scale": args.map_scale,
            "bbox_mode": args.bbox_mode, "bbox_n_per_side": args.bbox_n_per_side}
 
     new_images, new_anns, logs = [], [], []

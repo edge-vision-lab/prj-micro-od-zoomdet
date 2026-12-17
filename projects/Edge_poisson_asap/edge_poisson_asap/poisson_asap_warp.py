@@ -2,11 +2,15 @@
 ポアソン変形 + ASAP による非一様縮小の前処理（順写像と逆写像の作成まで）
 
 全体の流れ
-  1. get_expand_region(元画像) で、元画像サイズの 0/1 マップを得る（make_expand_region.py）
+  1. get_expand_region(画像) で 0/1 マップを得る（make_expand_region.py）
        0 = 縮小領域, 1 = 拡大領域
+       （変更）マップは元画像サイズでなくてもよい（縮めた画像から作ったマップなど）。
+       その場合は build_forward_map に in_size=元画像の (高さ, 幅) を渡す。
   2. 縮小後のサイズ（内容サイズ）を決める                       … このファイル
        枠 box_size（既定 800x800）に収まる最大サイズまで縦横比を保って縮小
-  3. マップを内容サイズへ縮小する（面積平均 -> 閾値で 0/1）       … このファイル
+       （変更）内容サイズは元画像の大きさ（in_size）から決め、マップの大きさは使わない
+  3. マップを内容サイズへ合わせる（エリア補間 -> 閾値で 0/1）     … このファイル
+       （変更）マップが内容サイズと同じなら何もしない。内容サイズより小さいマップは拡大する
   4. 元コードのノード種別（0:固定, 1:拡大, 2:縮小）に変換する     … このファイル
        外周は固定(0)、マップ1 -> 拡大(1)、マップ0 -> 縮小(2)
   5. 行列計算で各ノードの変形後の位置を求める（順写像）          … poisson_asap_solver.py
@@ -76,14 +80,21 @@ def compute_content_size(in_h, in_w, box_size=(800, 800)):
 
 def resize_region_map(region_map, out_h, out_w, thresh=0.5):
     """
-    元画像サイズの 0/1 マップを内容サイズへ縮小する。
-    面積平均（cv2.INTER_AREA）で「各出力画素に含まれる 1 の割合」を求め、
+    0/1 マップを内容サイズ (out_h, out_w) へ合わせる。
+    エリア補間（cv2.INTER_AREA）で「各出力画素に含まれる 1 の割合」を求め、
     thresh 以上を 1、未満を 0 にする。
     注意: uint8 のまま INTER_AREA をかけると割合が 0/1 に丸められるので、float32 にしてから縮小する。
+    （変更）
+      - マップがすでに内容サイズなら、そのまま返す（thresh は使われない）
+      - マップが内容サイズより小さいときは拡大になる。INTER_AREA は拡大では
+        最近傍補間に近い動きになるので、0/1 の境目はほぼそのまま引き伸ばされる
     """
     values = np.unique(region_map)
     if not np.isin(values, [0, 1]).all():
         raise ValueError(f"マップの値は 0/1 である必要があります（実際の値: {values}）")
+    # 変更: 大きさが同じなら縮小は不要（エリア補間しても値は変わらない）
+    if region_map.shape[:2] == (out_h, out_w):
+        return region_map.astype(np.uint8)
     ratio = cv2.resize(region_map.astype(np.float32), (out_w, out_h), interpolation=cv2.INTER_AREA)
     return (ratio >= thresh).astype(np.uint8)
 
@@ -333,26 +344,34 @@ class ForwardMap:
 
 def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
                       scale_expand=2.0, scale_shrink=0.5, w_target=1.0, w_asap=1.0,
-                      name=None, show_img=False, save_dir=None):
+                      name=None, show_img=False, in_size=None, save_dir=None):
     """
-    region_map: get_expand_region(元画像) の出力。元画像と同じ (H, W) の 0/1 マップ（0:縮小, 1:拡大）
+    region_map: get_expand_region の出力。0/1 マップ（0:縮小, 1:拡大）
+                （変更）元画像と同じ大きさでなくてもよい（in_size を参照）
     box_size  : 縮小の枠 (幅, 高さ)。既定 800x800
-    thresh    : マップ縮小時の閾値（面積平均した割合がこれ以上なら拡大）
+    thresh    : マップ縮小時の閾値（エリア補間で求めた割合がこれ以上なら拡大）
     name      : 可視化画像のファイル名に使う名前（None なら "mesh"）
     show_img  : True のとき、メッシュの可視化（{name}_mesh.png）と裏返りの可視化
                 （{name}_fold.png）を保存先に保存する
+    in_size   : （変更: 追加）元画像の (高さ, 幅)。内容サイズと src（元画像上の位置）はこれで決まる。
+                None ならこれまでどおり region_map の大きさを元画像の大きさとみなす。
+                縮めた画像から作ったマップを渡すときは必ず指定する
+                （指定しないと、マップの大きさを元画像と取り違えて src がずれる）
     save_dir  : （変更: 追加）可視化の保存先（親ディレクトリ）。None ならこれまでどおり DEBUG_DIR
     使用例:
         region_map = get_expand_region(img)
         fmap = build_forward_map(region_map, box_size=(800, 800))
         fmap = build_forward_map(region_map, name="0000001", show_img=True)   # 可視化も保存
+        # （変更）縮めた画像から作ったマップの場合
+        fmap = build_forward_map(small_region_map, in_size=img.shape[:2])
         # （変更）可視化を指定した場所に保存する場合
         fmap = build_forward_map(region_map, name="0000001", show_img=True, save_dir="out/")
     """
-    in_h, in_w = region_map.shape[:2]
+    # 変更: 元画像の大きさはマップからではなく in_size から取る（マップは縮めた画像のものでもよい）
+    in_h, in_w = in_size if in_size is not None else region_map.shape[:2]
     # 手順2: 枠に収まる縮小後のサイズ（= メッシュのサイズ）を決める
     out_h, out_w, scale = compute_content_size(in_h, in_w, box_size)
-    # 手順3: 元画像サイズのマップを、面積平均＋閾値で縮小後のサイズの 0/1 マップにする
+    # 手順3: マップを、エリア補間＋閾値で縮小後のサイズの 0/1 マップにする（同じ大きさなら何もしない）
     small_map = resize_region_map(region_map, out_h, out_w, thresh)
     # 手順4: 0/1 マップを元コードのノード種別（0:固定, 1:拡大, 2:縮小）に直す
     node_types = to_node_types(small_map)
@@ -405,6 +424,17 @@ def run_and_visualize():
         dt = time.perf_counter() - t0
         print(f"{W}x{H} -> 内容 {fmap.content_size[1]}x{fmap.content_size[0]}: {dt:.2f}s, "
               f"裏返り={fmap.n_fold}, 最小面積={fmap.min_area:.3f}")
+
+    # （変更: 追加）内容サイズのマップを in_size 付きで渡した場合も、内容サイズと src が
+    #   元画像サイズのマップのときと一致するか確認する（最後の1枚と同じ元画像サイズで）
+    H, W = fmap.in_size
+    out_h, out_w = fmap.content_size
+    small = make_dummy_region(out_h, out_w, size=max(1, round(50 * out_h / H)), seed=3)
+    fmap_small = build_forward_map(small, in_size=(H, W))
+    same_src = np.allclose(fmap_small.src, fmap.src)
+    print(f"内容サイズのマップ（{out_w}x{out_h}）を in_size 付きで渡した場合: "
+          f"内容 {fmap_small.content_size[1]}x{fmap_small.content_size[0]}, "
+          f"src が元画像サイズのマップと一致={same_src}, 裏返り={fmap_small.n_fold}")
 
     # メッシュと裏返りの可視化（show_img=True と同じ処理）を最後の1枚で確認する -> debug_mesh/ に保存
     print(f"メッシュの可視化を保存しました: {save_mesh_debug(fmap, 'dummy')}")

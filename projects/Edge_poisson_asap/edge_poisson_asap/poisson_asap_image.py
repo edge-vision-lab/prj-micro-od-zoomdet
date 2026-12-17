@@ -5,8 +5,26 @@
                         非一様縮小した画像を作る（cv2.remap）
   - resize_uniform    : 比較用の一様縮小（同じ枠・同じ補間。mmdet の Resize と同じ処理）
   - nonuniform_resize : 1枚の画像について、マップ -> 順写像 -> 逆写像 -> remap をまとめて行う
-  - edge_nonuniform_resize : 画像だけを渡すと、make_expand_region.get_expand_region で
-                        マップを作ってから nonuniform_resize を行う（実際に使う入口）
+  - edge_nonuniform_resize : 画像だけを渡すと、get_region_map でマップを作ってから
+                        nonuniform_resize を行う（実際に使う入口）
+  - get_region_map    : （変更: 追加）マップを作る大きさ（map_scale）まで画像を縮めてから
+                        make_expand_region.get_expand_region でマップを作る
+
+【変更（マップを作る画像の大きさ）】
+  これまではマップを常に元画像から作っていた。map_scale を指定すると、
+  画像を「内容サイズ（一様縮小・非一様縮小の出力と同じ大きさ）× map_scale」に縮めてから
+  マップを作る。
+      map_scale = None : 元画像のまま（これまでと同じ。既定）
+      map_scale = 1.0  : 内容サイズ（一様縮小した画像と同じ大きさ）
+      map_scale = 2.0  : 内容サイズの2倍（元画像より大きくなる場合は元画像のまま）
+      map_scale = 0.5  : 内容サイズの半分（マップは build_forward_map で内容サイズへ拡大される）
+  元画像の大きさは build_forward_map に in_size で渡すので、内容サイズと src は変わらない。
+  縮めた画像はマップを作るためだけに使い、remap は常に元画像から読み取る。
+  コマンドラインでは --map-scale（make_deformed_dataset.py と共通。add_map_args）。
+
+【変更（画像ごとの拡大率の削除）】
+  画像ごとに拡大率を変える処理（--adaptive-expand など）と、その記録（per_image.csv、
+  拡大率の分布の表示）はこのファイルから削除した。拡大率は全画像 --scale-expand で固定。
 
 nonuniform_resize(..., name=名前, show_img=True) とすると、メッシュの可視化を
 {名前}_mesh.png として保存する。保存先は save_dir で渡し、渡さなければ
@@ -15,17 +33,15 @@ poisson_asap_warp.DEBUG_DIR（debug_mesh/）。
 【変更（確認用画像の保存先を1か所に）】
   動作確認（このファイルの main）では、--out-dir を親ディレクトリとして、マップ作成
   （get_expand_region）・メッシュ・裏返り・比較図のすべての確認用画像をそこに保存する。
-  get_expand_region に save_dir を渡すので、make_expand_region.py 側にも save_dir 引数が必要。
-
-【変更（画像ごとの拡大率の削除）】
-  画像ごとに拡大率を変える処理（--adaptive-expand など）と、その記録（per_image.csv、
-  拡大率の分布の表示）はこのファイルから削除した。拡大率は全画像 --scale-expand で固定。
+  get_expand_region に save_dir を渡すので、make_expand_region.py 側にも
+  save_dir 引数が必要（get_region_map を参照）。
 
 32 の倍数へのパディングはここでは行わない（検出器に入れる直前に mmdet 側で行う）。
 
 動作確認 / make_deformed_dataset.py のデバッグ用（projects/Edge_poisson_asap/ で実行）:
     python -m edge_poisson_asap.poisson_asap_image --image 画像 [画像 ...] \
         [--scale-expand 2.0 --scale-shrink 0.5 --w-target 1.0 --w-asap 1.0 --thresh 0.5]
+        [--map-scale 1.0]   # マップを作る画像の大きさ（内容サイズに対する倍率。変更: 追加）
   --image には画像ファイルかフォルダを1つ以上指定する（フォルダなら中の画像を名前順に --limit 枚）。
   変形の強さ（--scale-expand など）は make_deformed_dataset.py と同じ引数・同じ既定値にしてあるので、
   データセットを作る前に、使う設定での変形・メッシュ・裏返りを数枚で下見するのに使える。
@@ -40,7 +56,7 @@ import cv2
 import numpy as np
 
 # 同じパッケージ内のファイルを相対 import する
-from .make_expand_region import get_expand_region      # 利用者のマップ作成（元画像 -> 0/1）
+from .make_expand_region import get_expand_region      # 利用者のマップ作成（画像 -> 0/1）
 from .poisson_asap_warp import build_forward_map, compute_content_size, save_fold_overlay
 from .poisson_asap_remap import build_inverse_map
 
@@ -54,10 +70,10 @@ def warp_image(img, map_x, map_y, interpolation=cv2.INTER_LINEAR):
     map_x, map_y は build_inverse_map の出力（元画像の座標, float32）。
     出力の大きさは map の大きさ（= 内容サイズ）になる。
 
-    interpolation: 元画像の画素の間を読むときの補間。既定は双線形（一様縮小と同じ）。
+    interpolation: 元画像の画素の間を読むときの補間。既定はバイリニア補間（一様縮小と同じ）。
     borderMode   : 参照先は外周固定のため元画像の内側に収まるが、画素の端ぎりぎりを
                    読むときに外側の値が混ざらないよう、端の画素を延長して使う。
-    注意: 縮小領域では元画像を数画素おきに読むので、双線形補間では間の画素の情報が
+    注意: 縮小領域では元画像を数画素おきに読むので、バイリニア補間では間の画素の情報が
           使われず、細かい模様がギザギザになる（エイリアシング）ことがある。
     """
     return cv2.remap(img, map_x, map_y, interpolation=interpolation,
@@ -67,7 +83,7 @@ def warp_image(img, map_x, map_y, interpolation=cv2.INTER_LINEAR):
 def resize_uniform(img, box_size=(800, 800), interpolation=cv2.INTER_LINEAR):
     """
     比較用の一様縮小。非一様縮小と同じ枠・同じ丸め方で内容サイズを決め、cv2.resize で縮小する。
-    （mmdet の Resize(keep_ratio=True) も cv2.resize の双線形補間を使う）
+    （mmdet の Resize(keep_ratio=True) も cv2.resize のバイリニア補間を使う）
     """
     in_h, in_w = img.shape[:2]
     out_h, out_w, _ = compute_content_size(in_h, in_w, box_size)
@@ -81,7 +97,8 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
     """
     1枚の画像を非一様縮小する（手順2〜7をまとめて実行）。
     img       : 元画像 (H, W) または (H, W, C)
-    region_map: get_expand_region(img) の出力。img と同じ (H, W) の 0/1 マップ
+    region_map: 0/1 マップ。get_expand_region(img) の出力（img と同じ大きさ）か、
+                （変更）get_region_map で縮めた画像から作ったマップ（大きさは img と違ってよい）
     name      : 可視化画像のファイル名に使う名前（show_img=True のとき）
     show_img  : True のとき、メッシュの可視化を {save_dir}/{name}_mesh.png に保存する
     save_dir  : （変更: 追加）可視化の保存先（親ディレクトリ）。None なら poisson_asap_warp.DEBUG_DIR
@@ -90,13 +107,15 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
       fmap   : ForwardMap（順写像。正解ボックスの変換に使う）
       maps   : (map_x, map_y) 逆写像（検出結果を元画像の座標に戻すのに使う）
     """
-    if region_map.shape[:2] != img.shape[:2]:
-        raise ValueError(f"マップの大きさ {region_map.shape[:2]} が画像 {img.shape[:2]} と違います")
+    # 変更: マップの大きさが元画像と同じという制限をなくした（縮めた画像から作ったマップも受け付ける）。
+    #       代わりに、縦横比が元画像と大きく違うマップ（別の画像のマップなど）だけを弾く
+    check_map_aspect(region_map, img)
     # 手順2〜5: 順写像（各ノードの元画像上の位置 src と、変形後の位置 dst）
     #   show_img=True ならメッシュ作成側（poisson_asap_warp）で可視化を保存する
+    #   変更: 元画像の大きさを in_size で渡す（内容サイズと src はマップではなく元画像から決める）
     fmap = build_forward_map(region_map, box_size, thresh, scale_expand, scale_shrink,
                              w_target, w_asap, name=name, show_img=show_img,
-                             save_dir=save_dir)   # 変更: 保存先も渡す
+                             in_size=img.shape[:2], save_dir=save_dir)   # 変更: 保存先も渡す
     # 手順6: 逆写像（出力の各画素が読む元画像の座標）
     map_x, map_y = build_inverse_map(fmap, method=inverse_method)
     # 手順7: 元画像から読み取って非一様縮小
@@ -104,16 +123,91 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
     return warped, fmap, (map_x, map_y)
 
 
-def edge_nonuniform_resize(img, box_size=(800, 800), **kwargs):
+# ===========================================================================
+# （変更: 追加）マップを作る画像の大きさ
+# ===========================================================================
+def map_input_size(in_h, in_w, box_size=(800, 800), map_scale=None):
+    """
+    マップを作る画像の大きさ (高さ, 幅) を決める。
+      map_scale = None : 元画像の大きさ（これまでと同じ）
+      map_scale = s    : 内容サイズ × s（丸め方は compute_content_size と同じ int(x + 0.5)）
+                         元画像より大きくなる場合は元画像の大きさで止める
+                         （元画像にない細かさは作れず、拡大しても計算が増えるだけのため）
+    """
+    if map_scale is None:
+        return in_h, in_w
+    if map_scale <= 0:
+        raise ValueError(f"map_scale は正の値である必要があります（{map_scale}）")
+    out_h, out_w, _ = compute_content_size(in_h, in_w, box_size)
+    map_h = max(1, int(out_h * map_scale + 0.5))
+    map_w = max(1, int(out_w * map_scale + 0.5))
+    if map_h >= in_h or map_w >= in_w:
+        return in_h, in_w
+    return map_h, map_w
+
+
+def make_map_input(img, box_size=(800, 800), map_scale=None):
+    """
+    マップを作るために、元画像を map_input_size の大きさへ縮める。
+    縮小にはエリア補間（cv2.INTER_AREA）を使う。バイリニア補間（一様縮小と同じ）で大きく縮めると
+    画素を飛ばして読むためギザギザ（エイリアシング）が出て、偽のエッジが増えるおそれがあるため。
+    （一様縮小した画像と全く同じものからマップを作りたい場合は INTER_LINEAR に変える）
+    大きさが元画像と同じなら、元画像をそのまま返す（コピーしない）。
+    """
+    in_h, in_w = img.shape[:2]
+    map_h, map_w = map_input_size(in_h, in_w, box_size, map_scale)
+    if (map_h, map_w) == (in_h, in_w):
+        return img
+    return cv2.resize(img, (map_w, map_h), interpolation=cv2.INTER_AREA)
+
+
+def get_region_map(img, box_size=(800, 800), map_scale=None, name=None, show_img=False,
+                   save_dir=None):
+    """
+    map_scale の大きさまで縮めた画像から、get_expand_region でマップを作る。
+    img      : 元画像（BGR, uint8）
+    name, show_img: get_expand_region にそのまま渡す（確認用の画像の保存）
+    save_dir : （変更: 追加）確認用の画像の保存先（親ディレクトリ）。get_expand_region に渡す。
+               None のときは渡さない（get_expand_region の既定の保存先のまま。
+               make_expand_region.py を直す前でも動くようにするため）
+    Returns: 0/1 マップ（大きさは map_input_size のもの。元画像と違ってよい）
+    """
+    map_img = make_map_input(img, box_size, map_scale)
+    # name を渡さないときは、get_expand_region の既定の引数のまま呼ぶ（これまでの呼び方と同じ）
+    if name is None:
+        return get_expand_region(map_img)
+    if save_dir is None:
+        return get_expand_region(map_img, name, show_img=show_img)
+    # 変更: 保存先を渡す（make_expand_region.py の get_expand_region に save_dir 引数が必要）
+    return get_expand_region(map_img, name, show_img=show_img, save_dir=save_dir)
+
+
+def check_map_aspect(region_map, img, tol=0.05):
+    """
+    マップの縦横比が元画像とほぼ同じかを確かめる（大きさは違ってよい）。
+    丸めで 1 画素ずれる分は許すよう、比の差が tol（既定 5%）を超えたときだけエラーにする。
+    （4:3 と 16:9 の取り違えは約 33% の差になるので、これで弾ける）
+    """
+    if region_map.ndim != 2:
+        raise ValueError(f"マップは2次元 (H, W) である必要があります（実際: {region_map.shape}）")
+    mh, mw = region_map.shape
+    ih, iw = img.shape[:2]
+    if abs((mw / mh) / (iw / ih) - 1.0) > tol:
+        raise ValueError(f"マップ {mw}x{mh} と画像 {iw}x{ih} の縦横比が違います")
+
+
+def edge_nonuniform_resize(img, box_size=(800, 800), map_scale=None, **kwargs):
     """
     画像だけを渡して非一様縮小する入口。
-      1. get_expand_region(img) で元画像サイズの 0/1 マップを作る（make_expand_region.py）
+      1. get_region_map で 0/1 マップを作る（中で get_expand_region を呼ぶ。make_expand_region.py）
       2. nonuniform_resize でマップ -> 順写像 -> 逆写像 -> remap を行う
-    img   : cv2.imread で読んだ元画像（BGR, uint8）
-    kwargs: nonuniform_resize の引数（thresh, scale_expand, scale_shrink など）
+    img      : cv2.imread で読んだ元画像（BGR, uint8）
+    map_scale: （変更: 追加）マップを作る画像の大きさ（内容サイズに対する倍率）。None なら元画像のまま
+    kwargs   : nonuniform_resize の引数（thresh, scale_expand, scale_shrink など）
     Returns: warped, fmap, (map_x, map_y), region_map
     """
-    region_map = get_expand_region(img)
+    # 変更: map_scale の大きさまで縮めてからマップを作る（None ならこれまでどおり元画像から）
+    region_map = get_region_map(img, box_size, map_scale)
     warped, fmap, maps = nonuniform_resize(img, region_map, box_size, **kwargs)
     return warped, fmap, maps, region_map
 
@@ -137,10 +231,17 @@ def collect_images(paths, limit):
 
 
 def overlay_region(img, region_map, alpha=0.4):
-    """マップの 1（拡大領域）を赤く重ねた画像（確認用）"""
+    """
+    マップの 1（拡大領域）を赤く重ねた画像（確認用）。
+    （変更）マップが縮めた画像から作られていて大きさが違うときは、最近傍補間（0/1 のまま
+    一番近い画素の値を使う）で元画像の大きさへ広げてから重ねる。
+    """
     color = img.copy() if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     red = np.zeros_like(color)
     red[..., 2] = 255   # BGR の R
+    if region_map.shape[:2] != color.shape[:2]:
+        region_map = cv2.resize(region_map.astype(np.uint8), (color.shape[1], color.shape[0]),
+                                interpolation=cv2.INTER_NEAREST)
     mask = region_map.astype(bool)
     color[mask] = (alpha * red[mask] + (1 - alpha) * color[mask]).astype(np.uint8)
     return color
@@ -152,7 +253,9 @@ def save_comparison(path, img, region_map, uniform, warped):
     matplotlib.use("Agg")   # 画面表示が使えない環境なのでファイルに保存する
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 3, figsize=(24, 5))
-    panels = [(overlay_region(img, region_map), "original + expand region (red)"),
+    # 変更: マップを作った大きさもタイトルに出す（元画像と違う大きさで作ったかがわかるように）
+    panels = [(overlay_region(img, region_map),
+               f"original + expand region (red, map {region_map.shape[1]}x{region_map.shape[0]})"),
               (uniform, f"uniform {uniform.shape[1]}x{uniform.shape[0]}"),
               (warped, f"poisson+ASAP {warped.shape[1]}x{warped.shape[0]}")]
     for ax, (im, title) in zip(axes, panels):
@@ -162,6 +265,22 @@ def save_comparison(path, img, region_map, uniform, warped):
     plt.tight_layout()
     plt.savefig(path, dpi=100)
     plt.close(fig)
+
+
+def add_map_args(parser):
+    """
+    （変更: 追加）マップを作る画像の大きさの引数。make_deformed_dataset.py でも同じものを使う。
+    """
+    parser.add_argument("--map-scale", type=float, default=None,
+                        help="マップを作る画像の大きさ（内容サイズに対する倍率。1.0 = 一様縮小と同じ大きさ）。"
+                             "指定しなければ元画像のまま（これまでと同じ）")
+
+
+def describe_map_scale(map_scale):
+    """（変更: 追加）マップを作る大きさの設定を1行で表す（ログの最初に出す用）"""
+    if map_scale is None:
+        return "マップを作る画像: 元画像のまま"
+    return f"マップを作る画像: 内容サイズ x {map_scale}（元画像を超える場合は元画像のまま）"
 
 
 def parse_args():
@@ -178,7 +297,7 @@ def parse_args():
                         help="縮小の枠（幅 高さ）。既定 800 800")
     # --- 変形の強さ（make_deformed_dataset.py と同じ引数・既定値）---
     parser.add_argument("--thresh", type=float, default=0.5,
-                        help="マップ縮小時の閾値。面積平均した拡大領域の割合がこれ以上なら拡大")
+                        help="マップ縮小時の閾値。エリア補間で求めた拡大領域の割合がこれ以上なら拡大")
     parser.add_argument("--scale-expand", type=float, default=2.0,
                         help="拡大領域のセルを何倍にするかの目標倍率（既定 2.0）")
     parser.add_argument("--scale-shrink", type=float, default=0.5,
@@ -187,6 +306,7 @@ def parse_args():
                         help="目標倍率を優先する強さ（大きいほど倍率どおりに変形）")
     parser.add_argument("--w-asap", type=float, default=1.0,
                         help="形のゆがみを抑える強さ（大きいほど裏返りにくいが倍率は甘くなる）")
+    add_map_args(parser)        # 変更: マップを作る画像の大きさの引数
     parser.add_argument("--out-dir",
                         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "deform_images"),
                         help="結果の保存先。既定はこのファイルと同じ場所の deform_images/")
@@ -205,6 +325,7 @@ def main():
     print(f"変形の設定: box={box_size}, thresh={args.thresh}, "
           f"scale_expand={args.scale_expand}, scale_shrink={args.scale_shrink}, "
           f"w_target={args.w_target}, w_asap={args.w_asap}")
+    print(describe_map_scale(args.map_scale))   # 変更: マップを作る画像の大きさ
 
     files = collect_images(args.image, args.limit)
     if not files:
@@ -219,8 +340,10 @@ def main():
 
         # --- マップ作成と非一様縮小（時間を分けて測る）---
         t0 = time.perf_counter()
-        # 変更: マップの確認用画像も --out-dir に保存する（make_expand_region.py に save_dir 引数が必要）
-        region_map = get_expand_region(img, name, show_img=True, save_dir=args.out_dir)
+        # 変更: --map-scale の大きさまで縮めてからマップを作る（縮める時間もマップ作成に含める）
+        #       確認用の画像は --out-dir に保存する（変更: 保存先を1か所に）
+        region_map = get_region_map(img, box_size, args.map_scale, name, show_img=True,
+                                    save_dir=args.out_dir)
         t1 = time.perf_counter()
         # show_img=True: メッシュの可視化を {out-dir}/{name}_mesh.png に保存（時間に含まれる）
         # warp_kwargs: コマンドラインで指定した変形の強さ（--scale-expand など）
@@ -232,8 +355,9 @@ def main():
         # 裏返りの領域を変形後画像に重ねた画像も保存する（{out-dir}/{name}_fold_overlay.png）
         #   メッシュ上の可視化（_mesh.png, _fold.png）は build_forward_map 側で保存済み
         save_fold_overlay(warped, fmap, name, save_dir=args.out_dir)   # 変更: 保存先を --out-dir に
+        # 変更: マップを作った大きさも出す
         print(f"[{name}] 元画像 {img.shape[1]}x{img.shape[0]} -> {warped.shape[1]}x{warped.shape[0]}, "
-              f"裏返り={fmap.n_fold}, "
+              f"マップ {region_map.shape[1]}x{region_map.shape[0]}, 裏返り={fmap.n_fold}, "
               f"マップ作成 {t1 - t0:.2f}s, 非一様縮小 {t2 - t1:.2f}s（サイズの初回は分解を含む）")
 
         # --- 1枚目だけ: 変形しない設定の remap が一様縮小（cv2.resize）と一致するか ---
