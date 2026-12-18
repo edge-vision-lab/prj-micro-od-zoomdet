@@ -42,6 +42,8 @@ poisson_asap_warp.DEBUG_DIR（debug_mesh/）。
     python -m edge_poisson_asap.poisson_asap_image --image 画像 [画像 ...] \
         [--scale-expand 2.0 --scale-shrink 0.5 --w-target 1.0 --w-asap 1.0 --thresh 0.5]
         [--map-scale 1.0]   # マップを作る画像の大きさ（内容サイズに対する倍率。変更: 追加）
+    python -m edge_poisson_asap.poisson_asap_image --image ../../data/SeaDronesSee/images/val --limit 3 \
+         --out-dir ../../work_dirs/yolox_tiny_sds/eval_yolox_tiny_sds_poisson_asap_2-05/test_images/
   --image には画像ファイルかフォルダを1つ以上指定する（フォルダなら中の画像を名前順に --limit 枚）。
   変形の強さ（--scale-expand など）は make_deformed_dataset.py と同じ引数・同じ既定値にしてあるので、
   データセットを作る前に、使う設定での変形・メッシュ・裏返りを数枚で下見するのに使える。
