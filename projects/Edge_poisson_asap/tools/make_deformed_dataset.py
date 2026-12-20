@@ -46,10 +46,27 @@
   - 画像ごとにマップを作った大きさを annotations.json の画像情報（map_height, map_width）に残す
   使い方の例:
     python tools/make_deformed_dataset.py ... --map-scale 1.0
+
+【変更（CGP のマップ）】
+  - --map-method cgp --cgp-genome 遺伝子JSON を付けると、マップを CGP で求めた前処理手順で作る
+    （poisson_asap_image.get_region_map -> cgp/expand_region_cgp.get_expand_region_cgp）。
+    マップを作る解像度は遺伝子JSONの設定で決まるので、--map-scale は付けない（付けるとエラー）。
+    付けなければ、これまでどおりエッジ処理（--map-method edge が既定）。
+  - 使った遺伝子JSONを {out-dir}/cgp_genome.json にコピーし、処理手順をログに書く
+    （元の遺伝子JSONが後で上書きされても、データセットのフォルダだけで条件を追えるように）
+  - settings.json に map_method, cgp_genome が残る（引数をすべて残しているため）
+  使い方の例:
+    python tools/make_deformed_dataset.py ... --map-method cgp \
+        --cgp-genome ../../work_dirs/CGP/<出力先>/best_val_genome.json
+
+【変更（拡大領域の割合 p）】
+  画像ごとに、マップの 1（拡大）の画素の割合 p を求め、最後に平均・中央値・最小・最大をログに出す
+  （エッジマップと CGP マップを比べるため）。p はマップを作った大きさ（map_height, map_width）での値。
 """
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 from collections import defaultdict
@@ -64,13 +81,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # 変更: マップは get_expand_region を直接呼ばず、get_region_map 経由で作る
 #       （--map-scale の大きさまで縮めてから get_expand_region を呼ぶ）
 from edge_poisson_asap.poisson_asap_image import nonuniform_resize    # noqa: E402
-from edge_poisson_asap.poisson_asap_image import (add_map_args, describe_map_scale,  # noqa: E402
-                                                  get_region_map)
+# 変更: マップの作り方の切り替え（validate_map_args, describe_map_method）も読み込む
+from edge_poisson_asap.poisson_asap_image import (add_map_args, describe_map_method,  # noqa: E402
+                                                  get_region_map, validate_map_args)
 from edge_poisson_asap.box_transform import forward_bbox               # noqa: E402
 from edge_poisson_asap.box_method import add_box_args                  # noqa: E402
 
 # ログのファイル名（out-dir の直下に置く）
 LOG_NAME = "make_dataset.log"
+# 変更: CGP のときに遺伝子JSONをコピーする先のファイル名（out-dir の直下に置く）
+CGP_GENOME_COPY = "cgp_genome.json"
 
 # 各ワーカー（並列処理のプロセス）が共有する設定。initializer で一度だけ入れる
 _CFG = None
@@ -136,6 +156,20 @@ def print_fold_stats(n_fold):
               f"中央値 {np.median(values):.1f}, 最大 {int(values.max())} 箇所/枚")
         
 
+def print_expand_ratio_stats(ratios):
+    """
+    （変更: 追加）拡大領域の割合 p（画像ごと）の平均・中央値・最小・最大を出す。
+    エッジマップと CGP マップを比べるため。
+    ratios: 画像ごとの p の配列
+    """
+    if len(ratios) == 0:
+        print("  拡大領域の割合 p: 該当なし")
+        return
+    print(f"  拡大領域の割合 p（マップの 1 の画素の割合、{len(ratios)} 枚）: "
+          f"平均 {ratios.mean():.3f}, 中央値 {np.median(ratios):.3f}, "
+          f"最小 {ratios.min():.3f}, 最大 {ratios.max():.3f}")
+
+
 def process_one(job):
     """
     1枚分の処理。job = (画像情報 dict, その画像の正解のリスト)
@@ -150,7 +184,9 @@ def process_one(job):
 
     # 1. マップ作成（確認用の画像は保存しない）
     #    変更: --map-scale の大きさまで縮めた画像から作る（None なら元画像から。これまでと同じ）
-    region_map = get_region_map(img, tuple(cfg["box"]), cfg["map_scale"], stem, show_img=False)
+    #    変更: --map-method cgp なら遺伝子JSONの手順・解像度で作る
+    region_map = get_region_map(img, tuple(cfg["box"]), cfg["map_scale"], stem, show_img=False,
+                                map_method=cfg["map_method"], cgp_genome=cfg["cgp_genome"])
     # 2. 非一様縮小
     warped, fmap, (map_x, map_y) = nonuniform_resize(
         img, region_map, tuple(cfg["box"]), thresh=cfg["thresh"],
@@ -184,7 +220,9 @@ def process_one(job):
     # 変更: マップを作った大きさを残す（--map-scale の確認用）
     new_info["map_height"], new_info["map_width"] = region_map.shape[:2]
     log = {"image_id": img_info["id"], "file_name": img_info["file_name"], "n_fold": fmap.n_fold,
-           "n_small": int(sum(1 for a in new_anns if a["bbox"][2] < 1 or a["bbox"][3] < 1))}
+           "n_small": int(sum(1 for a in new_anns if a["bbox"][2] < 1 or a["bbox"][3] < 1)),
+           # 変更: 拡大領域の割合 p（0/1 でも 0/255 でも数えられるよう 0 以外の画素の割合にする）
+           "expand_ratio": float(np.count_nonzero(region_map) / region_map.size)}
     return new_info, new_anns, log
 
 
@@ -214,6 +252,8 @@ def parse_args():
 
 def main():
     args = parse_args()
+    # 変更: マップの作り方の引数を先に確かめる（保存先を作る前に止める）
+    validate_map_args(args.map_method, args.map_scale, args.cgp_genome)
     # 変更: ログを残すため、表示より先に保存先を作ってログを開始する
     os.makedirs(os.path.join(args.out_dir, "images"), exist_ok=True)
     if args.save_mesh:
@@ -221,7 +261,12 @@ def main():
     log_path = start_log(args.out_dir)
 
     print(f"正解ボックスの作り方: mode={args.bbox_mode}, n_per_side={args.bbox_n_per_side}")
-    print(describe_map_scale(args.map_scale))   # 変更: マップを作る画像の大きさ
+    # 変更: マップの作り方と大きさ（cgp なら遺伝子JSONの場所・解像度・処理手順も）
+    print(describe_map_method(args.map_method, args.map_scale, args.cgp_genome))
+    if args.map_method == "cgp":
+        # 変更: 使った遺伝子JSONを出力先にコピーする（元のファイルが後で上書きされても条件を追えるように）
+        shutil.copyfile(args.cgp_genome, os.path.join(args.out_dir, CGP_GENOME_COPY))
+        print(f"遺伝子JSONのコピー: {os.path.join(args.out_dir, CGP_GENOME_COPY)}")
     print(f"拡大率: 全画像 {args.scale_expand}（固定）")
 
     with open(args.ann) as f:
@@ -240,6 +285,9 @@ def main():
            "w_asap": args.w_asap, "save_mesh": args.save_mesh,
            # 変更: マップを作る画像の大きさ
            "map_scale": args.map_scale,
+           # 変更: マップの作り方（ワーカーの作業場所に関係なく読めるよう遺伝子JSONは絶対パスにする）
+           "map_method": args.map_method,
+           "cgp_genome": os.path.abspath(args.cgp_genome) if args.cgp_genome else None,
            "bbox_mode": args.bbox_mode, "bbox_n_per_side": args.bbox_n_per_side}
 
     new_images, new_anns, logs = [], [], []
@@ -266,6 +314,8 @@ def main():
     print(f"  裏返りのあった画像: {sum(lg['n_fold'] > 0 for lg in logs)} 枚")
     # 枚数だけでは差が見えにくいので、1枚あたりの裏返りの箇所数も出す
     print_fold_stats(np.array([lg["n_fold"] for lg in logs]))
+    # 変更: 拡大領域の割合 p（エッジマップと CGP マップの比較用）
+    print_expand_ratio_stats(np.array([lg["expand_ratio"] for lg in logs]))
     print(f"  変形後に幅か高さが1画素未満のボックス: {sum(lg['n_small'] for lg in logs)} 個"
           f"（mmdet の学習では読み込み時に除外される）")
     # 変更: 終了時刻と合計時間、ログの場所

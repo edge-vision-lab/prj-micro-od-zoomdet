@@ -9,6 +9,19 @@
                         nonuniform_resize を行う（実際に使う入口）
   - get_region_map    : （変更: 追加）マップを作る大きさ（map_scale）まで画像を縮めてから
                         make_expand_region.get_expand_region でマップを作る
+                        （変更: map_method="cgp" のときは cgp.expand_region_cgp でマップを作る）
+
+【変更（マップの作り方の切り替え: エッジ処理 / CGP）】
+  map_method（コマンドラインでは --map-method）でマップの作り方を切り替える．
+      edge : これまでどおり make_expand_region.get_expand_region（既定）
+      cgp  : CGP で求めた前処理手順（cgp/expand_region_cgp.get_expand_region_cgp）
+             手順と解像度は遺伝子JSON（--cgp-genome）で決まる．マップの大きさは遺伝子JSONの
+             max_side, size_divisor（長辺800px など）になり，元画像とは違ってよい
+             （nonuniform_resize は大きさの違うマップを受け付ける）．
+  cgp のとき --map-scale は使わない（解像度を2か所で指定できると取り違えるので，両方あればエラー．
+  validate_map_args）．cgp パッケージは map_method="cgp" のときだけ読み込むので，
+  edge のときの動作・必要なファイルはこれまでと同じ．
+  コマンドラインの引数は add_map_args（make_deformed_dataset.py と共通）に追加した．
 
 【変更（マップを作る画像の大きさ）】
   これまではマップを常に元画像から作っていた。map_scale を指定すると、
@@ -44,6 +57,8 @@ poisson_asap_warp.DEBUG_DIR（debug_mesh/）。
         [--map-scale 1.0]   # マップを作る画像の大きさ（内容サイズに対する倍率。変更: 追加）
     python -m edge_poisson_asap.poisson_asap_image --image ../../data/SeaDronesSee/images/val --limit 3 \
          --out-dir ../../work_dirs/yolox_tiny_sds/eval_yolox_tiny_sds_poisson_asap_2-05/test_images/
+    （変更）CGP のマップで下見する場合は --map-method cgp --cgp-genome 遺伝子JSON を付ける
+            （--map-scale は付けない）
   --image には画像ファイルかフォルダを1つ以上指定する（フォルダなら中の画像を名前順に --limit 枚）。
   変形の強さ（--scale-expand など）は make_deformed_dataset.py と同じ引数・同じ既定値にしてあるので、
   データセットを作る前に、使う設定での変形・メッシュ・裏返りを数枚で下見するのに使える。
@@ -164,7 +179,7 @@ def make_map_input(img, box_size=(800, 800), map_scale=None):
 
 
 def get_region_map(img, box_size=(800, 800), map_scale=None, name=None, show_img=False,
-                   save_dir=None):
+                   save_dir=None, map_method="edge", cgp_genome=None):
     """
     map_scale の大きさまで縮めた画像から、get_expand_region でマップを作る。
     img      : 元画像（BGR, uint8）
@@ -172,8 +187,16 @@ def get_region_map(img, box_size=(800, 800), map_scale=None, name=None, show_img
     save_dir : （変更: 追加）確認用の画像の保存先（親ディレクトリ）。get_expand_region に渡す。
                None のときは渡さない（get_expand_region の既定の保存先のまま。
                make_expand_region.py を直す前でも動くようにするため）
-    Returns: 0/1 マップ（大きさは map_input_size のもの。元画像と違ってよい）
+    map_method: （変更: 追加）"edge"（既定。これまでどおり）または "cgp"
+    cgp_genome: （変更: 追加）map_method="cgp" のときの遺伝子JSONのパス
+    Returns: 0/1 マップ（大きさは map_input_size のもの。cgp なら遺伝子JSONの解像度。元画像と違ってよい）
     """
+    # 変更: CGP のときは遺伝子JSONの解像度で作る（map_scale は使わない。validate_map_args で確認済み）
+    if map_method == "cgp":
+        # cgp パッケージは使うときだけ読み込む（edge のときは不要なため）
+        from cgp.expand_region_cgp import get_expand_region_cgp
+        return get_expand_region_cgp(img, cgp_genome, name, show_img=show_img, save_dir=save_dir)
+
     map_img = make_map_input(img, box_size, map_scale)
     # name を渡さないときは、get_expand_region の既定の引数のまま呼ぶ（これまでの呼び方と同じ）
     if name is None:
@@ -198,18 +221,22 @@ def check_map_aspect(region_map, img, tol=0.05):
         raise ValueError(f"マップ {mw}x{mh} と画像 {iw}x{ih} の縦横比が違います")
 
 
-def edge_nonuniform_resize(img, box_size=(800, 800), map_scale=None, **kwargs):
+def edge_nonuniform_resize(img, box_size=(800, 800), map_scale=None, map_method="edge",
+                           cgp_genome=None, **kwargs):
     """
     画像だけを渡して非一様縮小する入口。
       1. get_region_map で 0/1 マップを作る（中で get_expand_region を呼ぶ。make_expand_region.py）
       2. nonuniform_resize でマップ -> 順写像 -> 逆写像 -> remap を行う
     img      : cv2.imread で読んだ元画像（BGR, uint8）
     map_scale: （変更: 追加）マップを作る画像の大きさ（内容サイズに対する倍率）。None なら元画像のまま
+    map_method, cgp_genome: （変更: 追加）マップの作り方（get_region_map を参照）
     kwargs   : nonuniform_resize の引数（thresh, scale_expand, scale_shrink など）
     Returns: warped, fmap, (map_x, map_y), region_map
     """
     # 変更: map_scale の大きさまで縮めてからマップを作る（None ならこれまでどおり元画像から）
-    region_map = get_region_map(img, box_size, map_scale)
+    validate_map_args(map_method, map_scale, cgp_genome)   # 変更: 組み合わせの確認
+    region_map = get_region_map(img, box_size, map_scale,
+                                map_method=map_method, cgp_genome=cgp_genome)
     warped, fmap, maps = nonuniform_resize(img, region_map, box_size, **kwargs)
     return warped, fmap, maps, region_map
 
@@ -275,7 +302,33 @@ def add_map_args(parser):
     """
     parser.add_argument("--map-scale", type=float, default=None,
                         help="マップを作る画像の大きさ（内容サイズに対する倍率。1.0 = 一様縮小と同じ大きさ）。"
-                             "指定しなければ元画像のまま（これまでと同じ）")
+                             "指定しなければ元画像のまま（これまでと同じ）。--map-method cgp では使わない")
+    # 変更: マップの作り方の切り替え（エッジ処理 / CGP）
+    parser.add_argument("--map-method", choices=("edge", "cgp"), default="edge",
+                        help="マップの作り方。edge: エッジ処理（get_expand_region、既定）/ "
+                             "cgp: CGP で求めた前処理手順（--cgp-genome の遺伝子JSONを使う）")
+    parser.add_argument("--cgp-genome", default=None,
+                        help="--map-method cgp のときの遺伝子JSON（train.py の best_val_genome.json など）。"
+                             "マップを作る解像度もこの中の設定で決まる")
+
+
+def validate_map_args(map_method, map_scale, cgp_genome):
+    """
+    （変更: 追加）マップの作り方の引数の組み合わせを確かめる。
+      - cgp なのに遺伝子JSONが無い / 見つからない -> エラー
+      - cgp なのに map_scale がある -> エラー（解像度は遺伝子JSONで決まるので、取り違え防止）
+      - edge なのに遺伝子JSONがある -> エラー（指定したつもりで使われないのを防ぐ）
+    """
+    if map_method == "cgp":
+        if cgp_genome is None:
+            raise ValueError("--map-method cgp では --cgp-genome（遺伝子JSON）が必要です")
+        if not os.path.isfile(cgp_genome):
+            raise FileNotFoundError(f"遺伝子JSONが見つかりません: {cgp_genome}")
+        if map_scale is not None:
+            raise ValueError("--map-method cgp では --map-scale は使いません"
+                             "（マップの解像度は遺伝子JSONの max_side, size_divisor で決まる）")
+    elif cgp_genome is not None:
+        raise ValueError("--cgp-genome は --map-method cgp のときだけ指定してください")
 
 
 def describe_map_scale(map_scale):
@@ -283,6 +336,17 @@ def describe_map_scale(map_scale):
     if map_scale is None:
         return "マップを作る画像: 元画像のまま"
     return f"マップを作る画像: 内容サイズ x {map_scale}（元画像を超える場合は元画像のまま）"
+
+
+def describe_map_method(map_method, map_scale, cgp_genome):
+    """
+    （変更: 追加）マップの作り方と大きさの設定を文字列にする（ログの最初に出す用）。
+    cgp のときは遺伝子JSONの場所・世代・解像度・処理手順を出す。
+    """
+    if map_method == "cgp":
+        from cgp.expand_region_cgp import describe_cgp_map   # 使うときだけ読み込む
+        return "マップの作り方: CGP\n" + describe_cgp_map(cgp_genome)
+    return "マップの作り方: エッジ処理（get_expand_region）\n" + describe_map_scale(map_scale)
 
 
 def parse_args():
@@ -317,6 +381,8 @@ def parse_args():
 
 def main():
     args = parse_args()
+    # 変更: マップの作り方の引数を先に確かめる（cgp なのに遺伝子JSONが無い、など）
+    validate_map_args(args.map_method, args.map_scale, args.cgp_genome)
     box_size = tuple(args.box)
     os.makedirs(args.out_dir, exist_ok=True)
     # nonuniform_resize に渡す変形の設定を1つにまとめる（無変形チェック以外は常にこれを使う）
@@ -327,7 +393,8 @@ def main():
     print(f"変形の設定: box={box_size}, thresh={args.thresh}, "
           f"scale_expand={args.scale_expand}, scale_shrink={args.scale_shrink}, "
           f"w_target={args.w_target}, w_asap={args.w_asap}")
-    print(describe_map_scale(args.map_scale))   # 変更: マップを作る画像の大きさ
+    # 変更: マップの作り方と大きさ（cgp なら遺伝子JSONの処理手順も）
+    print(describe_map_method(args.map_method, args.map_scale, args.cgp_genome))
 
     files = collect_images(args.image, args.limit)
     if not files:
@@ -344,8 +411,10 @@ def main():
         t0 = time.perf_counter()
         # 変更: --map-scale の大きさまで縮めてからマップを作る（縮める時間もマップ作成に含める）
         #       確認用の画像は --out-dir に保存する（変更: 保存先を1か所に）
+        #       変更: --map-method cgp なら遺伝子JSONの手順で作る
         region_map = get_region_map(img, box_size, args.map_scale, name, show_img=True,
-                                    save_dir=args.out_dir)
+                                    save_dir=args.out_dir, map_method=args.map_method,
+                                    cgp_genome=args.cgp_genome)
         t1 = time.perf_counter()
         # show_img=True: メッシュの可視化を {out-dir}/{name}_mesh.png に保存（時間に含まれる）
         # warp_kwargs: コマンドラインで指定した変形の強さ（--scale-expand など）
@@ -358,8 +427,10 @@ def main():
         #   メッシュ上の可視化（_mesh.png, _fold.png）は build_forward_map 側で保存済み
         save_fold_overlay(warped, fmap, name, save_dir=args.out_dir)   # 変更: 保存先を --out-dir に
         # 変更: マップを作った大きさも出す
+        # 変更: 拡大領域の割合 p（マップの 1 の画素の割合）も出す
+        p = np.count_nonzero(region_map) / region_map.size
         print(f"[{name}] 元画像 {img.shape[1]}x{img.shape[0]} -> {warped.shape[1]}x{warped.shape[0]}, "
-              f"マップ {region_map.shape[1]}x{region_map.shape[0]}, 裏返り={fmap.n_fold}, "
+              f"マップ {region_map.shape[1]}x{region_map.shape[0]}, p={p:.3f}, 裏返り={fmap.n_fold}, "
               f"マップ作成 {t1 - t0:.2f}s, 非一様縮小 {t2 - t1:.2f}s（サイズの初回は分解を含む）")
 
         # --- 1枚目だけ: 変形しない設定の remap が一様縮小（cv2.resize）と一致するか ---
