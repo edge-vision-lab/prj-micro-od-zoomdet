@@ -21,7 +21,7 @@ CONFIG="projects/Edge_poisson_asap/configs/yolox_tiny_heridal_poisson_2-05.py"
 
 # ---- 結果の置き場所 ---------------------------------------------------------
 TRAIN_DIR="work_dirs/yolox_tiny_heridal/poisson_2-05"        # 学習の結果と train.log
-EVAL_DIR="work_dirs/yolox_tiny_heridal/poisson_2-05"    # 評価の結果と eval.log
+EVAL_DIR="work_dirs/yolox_tiny_heridal/eval_poisson_2-05"    # 評価の結果と eval.log
 
 # ---- 評価に使うチェックポイント ---------------------------------------------
 EPOCH=50
