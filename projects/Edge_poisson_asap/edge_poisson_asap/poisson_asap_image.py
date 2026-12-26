@@ -11,6 +11,15 @@
                         make_expand_region.get_expand_region でマップを作る
                         （変更: map_method="cgp" のときは cgp.expand_region_cgp でマップを作る）
 
+【変更（手順5 の解き方の切り替え: ポアソン＋ASAP / 重み付きポアソン＋制約）】
+  --solver で、変形の解き方を切り替える（nonuniform_resize の solver, weighted_opts）。
+      asap     : これまでどおり ポアソン＋ASAP（既定）。--w-target, --w-asap を使う
+      weighted : 重み付きポアソン＋追い越し禁止・4隅外積の制約（weighted/solver.py）。
+                 --w-expand, --w-shrink, --w-mix（辺の重み）と --constraint などを使う。
+                 --w-target, --w-asap は使わない
+  weighted 用の引数を --solver asap と一緒に指定するとエラーにする（指定したつもりで使われないのを防ぐ。
+  validate_solver_args）。引数は add_solver_args（make_deformed_dataset.py と共通）。
+
 【変更（マップの作り方の切り替え: エッジ処理 / CGP）】
   map_method（コマンドラインでは --map-method）でマップの作り方を切り替える．
       edge : これまでどおり make_expand_region.get_expand_region（既定）
@@ -55,6 +64,7 @@ poisson_asap_warp.DEBUG_DIR（debug_mesh/）。
     python -m edge_poisson_asap.poisson_asap_image --image 画像 [画像 ...] \
         [--scale-expand 2.0 --scale-shrink 0.5 --w-target 1.0 --w-asap 1.0 --thresh 0.5]
         [--map-scale 1.0]   # マップを作る画像の大きさ（内容サイズに対する倍率。変更: 追加）
+        [--solver weighted --w-expand 10 --constraint both]   # 重み付きポアソン＋制約（変更: 追加）
     python -m edge_poisson_asap.poisson_asap_image --image ../../data/SeaDronesSee/images/val --limit 3 \
          --out-dir ../../work_dirs/yolox_tiny_sds/eval_yolox_tiny_sds_poisson_asap_2-05/test_images/
     （変更）CGP のマップで下見する場合は --map-method cgp --cgp-genome 遺伝子JSON を付ける
@@ -110,7 +120,8 @@ def resize_uniform(img, box_size=(800, 800), interpolation=cv2.INTER_LINEAR):
 def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
                       scale_expand=2.0, scale_shrink=0.5, w_target=1.0, w_asap=1.0,
                       inverse_method="fast", interpolation=cv2.INTER_LINEAR,
-                      name=None, show_img=False, save_dir=None):
+                      name=None, show_img=False, save_dir=None,
+                      solver="asap", weighted_opts=None):
     """
     1枚の画像を非一様縮小する（手順2〜7をまとめて実行）。
     img       : 元画像 (H, W) または (H, W, C)
@@ -119,6 +130,7 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
     name      : 可視化画像のファイル名に使う名前（show_img=True のとき）
     show_img  : True のとき、メッシュの可視化を {save_dir}/{name}_mesh.png に保存する
     save_dir  : （変更: 追加）可視化の保存先（親ディレクトリ）。None なら poisson_asap_warp.DEBUG_DIR
+    solver, weighted_opts: （変更: 追加）手順5 の解き方（build_forward_map にそのまま渡す）
     Returns:
       warped : 非一様縮小した画像（内容サイズ）
       fmap   : ForwardMap（順写像。正解ボックスの変換に使う）
@@ -132,7 +144,8 @@ def nonuniform_resize(img, region_map, box_size=(800, 800), thresh=0.5,
     #   変更: 元画像の大きさを in_size で渡す（内容サイズと src はマップではなく元画像から決める）
     fmap = build_forward_map(region_map, box_size, thresh, scale_expand, scale_shrink,
                              w_target, w_asap, name=name, show_img=show_img,
-                             in_size=img.shape[:2], save_dir=save_dir)   # 変更: 保存先も渡す
+                             in_size=img.shape[:2], save_dir=save_dir,   # 変更: 保存先も渡す
+                             solver=solver, weighted_opts=weighted_opts)  # 変更: 解き方も渡す
     # 手順6: 逆写像（出力の各画素が読む元画像の座標）
     map_x, map_y = build_inverse_map(fmap, method=inverse_method)
     # 手順7: 元画像から読み取って非一様縮小
@@ -331,6 +344,87 @@ def validate_map_args(map_method, map_scale, cgp_genome):
         raise ValueError("--cgp-genome は --map-method cgp のときだけ指定してください")
 
 
+# ===========================================================================
+# （変更: 追加）手順5 の解き方（solver）の引数
+# ===========================================================================
+# weighted 用の引数の名前と、指定しなかったときの値（deform_mesh_weighted の既定値と同じ）
+WEIGHTED_DEFAULTS = {"w_expand": 1.0, "w_shrink": 1.0, "w_mix": None, "constraint": "both",
+                     "min_area_ratio": 0.05, "min_edge_ratio": 0.1, "tile": 16, "margin": 6}
+
+
+def add_solver_args(parser):
+    """
+    （変更: 追加）手順5 の解き方の引数。make_deformed_dataset.py でも同じものを使う。
+    weighted 用の引数は既定値を None にしておき、指定されたかどうかを区別できるようにする
+    （--solver asap なのに指定されたらエラーにするため。既定値は solver_kwargs で入れる）。
+    """
+    parser.add_argument("--solver", choices=("asap", "weighted"), default="asap",
+                        help="変形の解き方。asap: ポアソン＋ASAP（既定。これまでどおり）/ "
+                             "weighted: 重み付きポアソン＋追い越し禁止・4隅外積の制約")
+    parser.add_argument("--w-expand", type=float, default=None,
+                        help="[weighted] 両端が拡大ノードの辺の重み（既定 1.0）")
+    parser.add_argument("--w-shrink", type=float, default=None,
+                        help="[weighted] 両端が縮小ノードの辺の重み（既定 1.0）")
+    parser.add_argument("--w-mix", type=float, default=None,
+                        help="[weighted] 種類の違う辺（拡大と縮小の境目・外周に接する辺）の重み。"
+                             "指定しなければ --w-shrink と同じ（パターンA）")
+    parser.add_argument("--constraint", choices=("none", "order", "cross", "both"), default=None,
+                        help="[weighted] 制約。none: なし / order: 追い越し禁止 / cross: 4隅外積 / "
+                             "both: 両方（既定）")
+    parser.add_argument("--min-area-ratio", type=float, default=None,
+                        help="[weighted] 4隅の外積の下限（変形前は 1。既定 0.05）")
+    parser.add_argument("--min-edge-ratio", type=float, default=None,
+                        help="[weighted] 追い越し禁止で、隣どうしの最小の間隔（変形前は 1。既定 0.1）")
+    parser.add_argument("--window-tile", type=int, default=None,
+                        help="[weighted] 制約を解き直す窓の区画の大きさ（セル数。既定 16）")
+    parser.add_argument("--window-margin", type=int, default=None,
+                        help="[weighted] 窓の余白（セル数。既定 6）")
+
+
+def _given_weighted_args(args):
+    """weighted 用の引数のうち、コマンドラインで指定されたもの（値が None でないもの）"""
+    names = {"w_expand": args.w_expand, "w_shrink": args.w_shrink, "w_mix": args.w_mix,
+             "constraint": args.constraint, "min_area_ratio": args.min_area_ratio,
+             "min_edge_ratio": args.min_edge_ratio, "tile": args.window_tile,
+             "margin": args.window_margin}
+    return {k: v for k, v in names.items() if v is not None}
+
+
+def validate_solver_args(args):
+    """（変更: 追加）--solver asap なのに weighted 用の引数が指定されていたらエラーにする"""
+    given = _given_weighted_args(args)
+    if args.solver == "asap" and given:
+        raise ValueError(f"weighted 用の引数 {sorted(given)} は --solver weighted のときだけ指定してください")
+
+
+def solver_kwargs(args):
+    """
+    （変更: 追加）nonuniform_resize に渡す solver, weighted_opts を引数から作る。
+    weighted のときは、指定されなかった引数に既定値（WEIGHTED_DEFAULTS）を入れる。
+    """
+    if args.solver == "asap":
+        return {"solver": "asap", "weighted_opts": None}
+    opts = dict(WEIGHTED_DEFAULTS)
+    opts.update(_given_weighted_args(args))
+    return {"solver": "weighted", "weighted_opts": opts}
+
+
+def describe_solver(kwargs, w_target, w_asap):
+    """（変更: 追加）解き方の設定を1行で表す（ログの最初に出す用）"""
+    if kwargs["solver"] == "asap":
+        return f"解き方: ポアソン＋ASAP（w_target={w_target}, w_asap={w_asap}）"
+    return f"解き方: 重み付きポアソン＋制約（{kwargs['weighted_opts']}。w_target, w_asap は使わない）"
+
+
+def describe_solve_info(fmap):
+    """（変更: 追加）weighted の解き方の記録を1行の文字列にする（asap なら空文字）"""
+    info = fmap.solve_info
+    if info is None:
+        return ""
+    return (f", 制約: 違反 {info['n_bad_before']}->{info['n_bad_after']} 箇所, 窓 {info['n_windows']}, "
+            f"時間 {info['time_unconstrained']:.1f}+{info['time_constrained']:.1f}s")
+
+
 def describe_map_scale(map_scale):
     """（変更: 追加）マップを作る大きさの設定を1行で表す（ログの最初に出す用）"""
     if map_scale is None:
@@ -373,6 +467,7 @@ def parse_args():
     parser.add_argument("--w-asap", type=float, default=1.0,
                         help="形のゆがみを抑える強さ（大きいほど裏返りにくいが倍率は甘くなる）")
     add_map_args(parser)        # 変更: マップを作る画像の大きさの引数
+    add_solver_args(parser)     # 変更: 手順5 の解き方（asap / weighted）の引数
     parser.add_argument("--out-dir",
                         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "deform_images"),
                         help="結果の保存先。既定はこのファイルと同じ場所の deform_images/")
@@ -383,18 +478,22 @@ def main():
     args = parse_args()
     # 変更: マップの作り方の引数を先に確かめる（cgp なのに遺伝子JSONが無い、など）
     validate_map_args(args.map_method, args.map_scale, args.cgp_genome)
+    validate_solver_args(args)   # 変更: --solver asap に weighted 用の引数を付けていないか
     box_size = tuple(args.box)
     os.makedirs(args.out_dir, exist_ok=True)
     # nonuniform_resize に渡す変形の設定を1つにまとめる（無変形チェック以外は常にこれを使う）
+    #   変更: 手順5 の解き方（solver, weighted_opts）も入れる
+    solver_kw = solver_kwargs(args)
     warp_kwargs = dict(thresh=args.thresh, scale_expand=args.scale_expand,
                        scale_shrink=args.scale_shrink, w_target=args.w_target,
-                       w_asap=args.w_asap)
+                       w_asap=args.w_asap, **solver_kw)
     # どの設定で動かしているかを最初に出す（デバッグ用。make_deformed_dataset.py と見比べやすく）
     print(f"変形の設定: box={box_size}, thresh={args.thresh}, "
           f"scale_expand={args.scale_expand}, scale_shrink={args.scale_shrink}, "
           f"w_target={args.w_target}, w_asap={args.w_asap}")
     # 変更: マップの作り方と大きさ（cgp なら遺伝子JSONの処理手順も）
     print(describe_map_method(args.map_method, args.map_scale, args.cgp_genome))
+    print(describe_solver(solver_kw, args.w_target, args.w_asap))   # 変更: 解き方
 
     files = collect_images(args.image, args.limit)
     if not files:
@@ -431,14 +530,16 @@ def main():
         p = np.count_nonzero(region_map) / region_map.size
         print(f"[{name}] 元画像 {img.shape[1]}x{img.shape[0]} -> {warped.shape[1]}x{warped.shape[0]}, "
               f"マップ {region_map.shape[1]}x{region_map.shape[0]}, p={p:.3f}, 裏返り={fmap.n_fold}, "
-              f"マップ作成 {t1 - t0:.2f}s, 非一様縮小 {t2 - t1:.2f}s（サイズの初回は分解を含む）")
+              f"マップ作成 {t1 - t0:.2f}s, 非一様縮小 {t2 - t1:.2f}s（サイズの初回は分解を含む）"
+              f"{describe_solve_info(fmap)}")   # 変更: weighted なら制約の記録も出す
 
         # --- 1枚目だけ: 変形しない設定の remap が一様縮小（cv2.resize）と一致するか ---
         #   これは remap 処理そのものの正しさを確かめる検証なので、指定した倍率とは無関係に
         #   scale_expand=scale_shrink=1.0（無変形）で固定する
         if n == 0:
+            #   変更: 解き方も指定のものにそろえる（asap の行列の分解を余計に作らないため）
             same, _, _ = nonuniform_resize(img, region_map, box_size,
-                                           scale_expand=1.0, scale_shrink=1.0)
+                                           scale_expand=1.0, scale_shrink=1.0, **solver_kw)
             diff = np.abs(same.astype(int) - uniform.astype(int))
             print(f"    無変形の remap と一様縮小の差: 最大 {diff.max()}, 平均 {diff.mean():.3f}（画素値 0〜255）")
 

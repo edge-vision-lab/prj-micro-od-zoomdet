@@ -59,11 +59,41 @@
     python tools/make_deformed_dataset.py ... --map-method cgp \
         --cgp-genome ../../work_dirs/CGP/<出力先>/best_val_genome.json
 
+【変更（手順5 の解き方の切り替え）】
+  - --solver weighted を付けると、ポアソン＋ASAP の代わりに重み付きポアソン＋追い越し禁止・4隅外積の
+    制約で変形する（weighted/solver.py）。重みは --w-expand, --w-shrink, --w-mix、
+    制約は --constraint など（poisson_asap_image.add_solver_args を参照）。
+    付けなければ、これまでどおりポアソン＋ASAP（--solver asap が既定）。
+  - settings.json に solver と weighted 用の引数が残る（引数をすべて残しているため。
+    指定しなかった weighted 用の引数は null になる。実際に使った値は make_dataset.log の「解き方」の行）
+  - weighted のときは、最後まで制約を満たせなかった箇所のある画像の枚数と、1枚あたりの時間をログに出す
+  - weighted は画像ごとに行列を分解し直す（800x600 で約3秒・約0.5GB）。asap のような分解の使い回しはない。
+    制約を解き直す時間は画像と重みによって大きく変わる（ダミーのマップで、重み均一なら約20秒、
+    --w-expand 10 なら約3分）。--workers を増やして並列にするとよい
+
+【変更（スレッドの奪い合いの対策）】
+  numpy/scipy（OpenBLAS）・OpenCV・Clarabel は、何も指定しないとそれぞれ PC の全コアぶんの
+  スレッドを立てる。--workers で複数のプロセスを並列に動かすと、プロセス数 x コア数のスレッドが
+  コアを奪い合い、1枚あたりが10倍以上遅くなった（研究室PC、--solver weighted、12並列）。
+  並列はプロセスの数（--workers）で行うので、各プロセスのスレッドを1本にする:
+    - numpy/scipy など: 環境変数 OMP_NUM_THREADS などを、numpy を読み込む前に 1 にする
+      （シェルで別の値を設定してあれば、そちらを優先する）
+    - OpenCV: cv2.setNumThreads(1)（親プロセスと、各作業用プロセスの初期化 _init_worker で）
+    - Clarabel: weighted/constraints.py の CLARABEL_MAX_THREADS = 1
+
 【変更（拡大領域の割合 p）】
   画像ごとに、マップの 1（拡大）の画素の割合 p を求め、最後に平均・中央値・最小・最大をログに出す
   （エッジマップと CGP マップを比べるため）。p はマップを作った大きさ（map_height, map_width）での値。
+
+【変更（画像ごとの p の記録を復活）】
+  「画像ごとの拡大率の削除」のときに一緒に消えていた、画像ごとの p の記録を戻した。
+  - annotations.json の画像情報に expand_ratio（p、小数4桁）を入れる（以前と同じ名前）
+  - {out-dir}/per_image.csv に、画像ごとの p と裏返りの箇所数を書く
+    （--solver weighted のときは、最後まで制約を満たせなかった箇所の数と変形の時間も書く）
+  拡大率（scale_expand）は全画像固定のままなので、以前あった scale_expand の列・項目は戻していない。
 """
 import argparse
+import csv
 import json
 import os
 import shutil
@@ -72,8 +102,15 @@ import time
 from collections import defaultdict
 from multiprocessing import Pool
 
-import cv2
-import numpy as np
+# 変更: 各プロセスの計算用スレッドを1本にする（numpy などを読み込む前に設定しないと効かない）。
+# シェルで値を設定してあればそちらを優先する（setdefault）。理由は冒頭の【スレッドの奪い合いの対策】
+for _name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "RAYON_NUM_THREADS"):
+    os.environ.setdefault(_name, "1")
+
+import cv2          # noqa: E402（上の環境変数の設定より後に読み込む必要がある）
+import numpy as np  # noqa: E402
+
+cv2.setNumThreads(1)   # 変更: OpenCV のスレッドも1本に（親プロセスの分。作業用プロセスは _init_worker でも設定）
 
 # tools/ から実行しても edge_poisson_asap パッケージを読み込めるよう、
 # 1つ上（projects/Edge_poisson_asap/）を import の探索先に加える
@@ -84,11 +121,16 @@ from edge_poisson_asap.poisson_asap_image import nonuniform_resize    # noqa: E4
 # 変更: マップの作り方の切り替え（validate_map_args, describe_map_method）も読み込む
 from edge_poisson_asap.poisson_asap_image import (add_map_args, describe_map_method,  # noqa: E402
                                                   get_region_map, validate_map_args)
+# 変更: 手順5 の解き方（--solver）の引数とその確認
+from edge_poisson_asap.poisson_asap_image import (add_solver_args, validate_solver_args,  # noqa: E402
+                                                  solver_kwargs, describe_solver)
 from edge_poisson_asap.box_transform import forward_bbox               # noqa: E402
 from edge_poisson_asap.box_method import add_box_args                  # noqa: E402
 
 # ログのファイル名（out-dir の直下に置く）
 LOG_NAME = "make_dataset.log"
+# 変更: 画像ごとの記録（p など）の CSV のファイル名（out-dir の直下に置く）
+PER_IMAGE_CSV = "per_image.csv"
 # 変更: CGP のときに遺伝子JSONをコピーする先のファイル名（out-dir の直下に置く）
 CGP_GENOME_COPY = "cgp_genome.json"
 
@@ -137,6 +179,7 @@ def start_log(out_dir):
 def _init_worker(cfg):
     global _CFG
     _CFG = cfg
+    cv2.setNumThreads(1)   # 変更: 作業用プロセスでも OpenCV のスレッドを1本にする（奪い合いの対策）
 
 
 def print_fold_stats(n_fold):
@@ -170,6 +213,44 @@ def print_expand_ratio_stats(ratios):
           f"最小 {ratios.min():.3f}, 最大 {ratios.max():.3f}")
 
 
+def print_solver_stats(logs):
+    """
+    （変更: 追加）--solver weighted のときの制約の記録をまとめて出す（asap なら何もしない）。
+      - 最後まで制約を満たせなかった箇所のある画像の枚数（0 枚が正常）
+      - 1枚あたりの変形の時間（制約なしで解く時間 + 制約を解き直す時間）の平均・最大
+    """
+    infos = [lg["solve_info"] for lg in logs if lg["solve_info"] is not None]
+    if not infos:
+        return
+    n_left = sum(1 for info in infos if info["n_bad_after"] > 0)
+    times = np.array([info["time_unconstrained"] + info["time_constrained"] for info in infos])
+    print(f"  制約: 最後まで満たせなかった箇所のある画像 {n_left} 枚"
+          f"（箇所の合計 {sum(info['n_bad_after'] for info in infos)}）")
+    print(f"  変形の時間（制約なし + 制約の解き直し）: 平均 {times.mean():.1f}s, 最大 {times.max():.1f}s /枚")
+
+
+def write_per_image_csv(path, logs):
+    """
+    （変更: 復活）画像ごとの p（拡大領域の割合）と裏返りの箇所数を CSV に書く。
+    --solver weighted のときは、最後まで制約を満たせなかった箇所の数と変形の時間の列も足す。
+    logs: process_one が返すログ用の情報のリスト
+    """
+    weighted = any(lg["solve_info"] is not None for lg in logs)
+    header = ["image_id", "file_name", "expand_ratio", "n_fold"]
+    if weighted:
+        header += ["n_bad_after", "solve_time"]
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(header)
+        for lg in sorted(logs, key=lambda lg: lg["image_id"]):   # 画像 id の順に並べる
+            row = [lg["image_id"], lg["file_name"], f"{lg['expand_ratio']:.4f}", lg["n_fold"]]
+            if weighted:
+                info = lg["solve_info"]
+                row += [info["n_bad_after"],
+                        f"{info['time_unconstrained'] + info['time_constrained']:.2f}"]
+            writer.writerow(row)
+
+
 def process_one(job):
     """
     1枚分の処理。job = (画像情報 dict, その画像の正解のリスト)
@@ -191,7 +272,8 @@ def process_one(job):
     warped, fmap, (map_x, map_y) = nonuniform_resize(
         img, region_map, tuple(cfg["box"]), thresh=cfg["thresh"],
         scale_expand=cfg["scale_expand"], scale_shrink=cfg["scale_shrink"],
-        w_target=cfg["w_target"], w_asap=cfg["w_asap"])
+        w_target=cfg["w_target"], w_asap=cfg["w_asap"],
+        **cfg["solver_kw"])   # 変更: 手順5 の解き方（solver, weighted_opts）
     cv2.imwrite(os.path.join(cfg["out_dir"], "images", stem + ".png"), warped)
 
     # 3. 正解ボックスを変形後の座標へ（作り方は引数で指定したもの。settings.json にも残る）
@@ -219,10 +301,15 @@ def process_one(job):
     new_info["orig_height"], new_info["orig_width"] = img.shape[:2]
     # 変更: マップを作った大きさを残す（--map-scale の確認用）
     new_info["map_height"], new_info["map_width"] = region_map.shape[:2]
+    # 変更: 拡大領域の割合 p（0/1 でも 0/255 でも数えられるよう 0 以外の画素の割合にする）
+    expand_ratio = float(np.count_nonzero(region_map) / region_map.size)
+    new_info["expand_ratio"] = round(expand_ratio, 4)   # 変更: 復活（annotations.json に画像ごとに残す）
     log = {"image_id": img_info["id"], "file_name": img_info["file_name"], "n_fold": fmap.n_fold,
            "n_small": int(sum(1 for a in new_anns if a["bbox"][2] < 1 or a["bbox"][3] < 1)),
-           # 変更: 拡大領域の割合 p（0/1 でも 0/255 でも数えられるよう 0 以外の画素の割合にする）
-           "expand_ratio": float(np.count_nonzero(region_map) / region_map.size)}
+           # 変更: 拡大領域の割合 p（上で求めたもの）
+           "expand_ratio": expand_ratio,
+           # 変更: weighted の制約の記録（asap なら None）
+           "solve_info": fmap.solve_info}
     return new_info, new_anns, log
 
 
@@ -241,11 +328,14 @@ def parse_args():
     parser.add_argument("--w-asap", type=float, default=1.0)
     # 変更: マップを作る画像の大きさ（--map-scale）。poisson_asap_image.py のデバッグ用と同じ引数
     add_map_args(parser)
+    # 変更: 手順5 の解き方（--solver asap / weighted）と weighted 用の引数
+    add_solver_args(parser)
     # 正解ボックスの作り方（--bbox-mode, --bbox-n-per-side）。正解を作る側なので既定値を持たせる
     add_box_args(parser, from_settings=False)
     parser.add_argument("--save-mesh", action="store_true", help="評価用にノード位置を保存（val 用）")
     parser.add_argument("--workers", type=int, default=1,
-                        help="並列プロセス数。1プロセスあたり分解に約4〜8GBのメモリを使う")
+                        help="並列プロセス数。1プロセスあたり分解に約4〜8GBのメモリを使う"
+                             "（--solver weighted なら約1GB。変更: 追記）")
     parser.add_argument("--limit", type=int, default=None, help="試しに先頭の何枚だけ処理する")
     return parser.parse_args()
 
@@ -254,6 +344,7 @@ def main():
     args = parse_args()
     # 変更: マップの作り方の引数を先に確かめる（保存先を作る前に止める）
     validate_map_args(args.map_method, args.map_scale, args.cgp_genome)
+    validate_solver_args(args)   # 変更: --solver asap に weighted 用の引数を付けていないか
     # 変更: ログを残すため、表示より先に保存先を作ってログを開始する
     os.makedirs(os.path.join(args.out_dir, "images"), exist_ok=True)
     if args.save_mesh:
@@ -268,6 +359,9 @@ def main():
         shutil.copyfile(args.cgp_genome, os.path.join(args.out_dir, CGP_GENOME_COPY))
         print(f"遺伝子JSONのコピー: {os.path.join(args.out_dir, CGP_GENOME_COPY)}")
     print(f"拡大率: 全画像 {args.scale_expand}（固定）")
+    # 変更: 手順5 の解き方（weighted なら実際に使う重み・制約の値もすべて出す）
+    solver_kw = solver_kwargs(args)
+    print(describe_solver(solver_kw, args.w_target, args.w_asap))
 
     with open(args.ann) as f:
         coco = json.load(f)
@@ -283,6 +377,8 @@ def main():
            "thresh": args.thresh, "scale_expand": args.scale_expand,
            "scale_shrink": args.scale_shrink, "w_target": args.w_target,
            "w_asap": args.w_asap, "save_mesh": args.save_mesh,
+           # 変更: 手順5 の解き方（solver, weighted_opts）
+           "solver_kw": solver_kw,
            # 変更: マップを作る画像の大きさ
            "map_scale": args.map_scale,
            # 変更: マップの作り方（ワーカーの作業場所に関係なく読めるよう遺伝子JSONは絶対パスにする）
@@ -309,6 +405,9 @@ def main():
     # 引数をすべて残す（bbox_mode, bbox_n_per_side も入る。評価・描画のツールがこれを読む）
     with open(os.path.join(args.out_dir, "settings.json"), "w") as f:
         json.dump(vars(args), f, indent=2, ensure_ascii=False)
+    # 変更: 復活。画像ごとの p と裏返りの箇所数（weighted なら制約の記録も）を CSV に残す
+    csv_path = os.path.join(args.out_dir, PER_IMAGE_CSV)
+    write_per_image_csv(csv_path, logs)
 
     print(f"完了: {len(new_images)} 枚, ボックス {len(new_anns)} 個")
     print(f"  裏返りのあった画像: {sum(lg['n_fold'] > 0 for lg in logs)} 枚")
@@ -316,11 +415,14 @@ def main():
     print_fold_stats(np.array([lg["n_fold"] for lg in logs]))
     # 変更: 拡大領域の割合 p（エッジマップと CGP マップの比較用）
     print_expand_ratio_stats(np.array([lg["expand_ratio"] for lg in logs]))
+    # 変更: weighted の制約の記録（満たせなかった画像の枚数・時間）
+    print_solver_stats(logs)
     print(f"  変形後に幅か高さが1画素未満のボックス: {sum(lg['n_small'] for lg in logs)} 個"
           f"（mmdet の学習では読み込み時に除外される）")
     # 変更: 終了時刻と合計時間、ログの場所
     print(f"終了: {time.strftime('%Y-%m-%d %H:%M:%S')}（UTC）, 合計 {time.perf_counter() - t0:.0f}s")
     print(f"ログ: {log_path}")
+    print(f"画像ごとの記録: {csv_path}")   # 変更: 復活した per_image.csv の場所
 
 
 if __name__ == "__main__":

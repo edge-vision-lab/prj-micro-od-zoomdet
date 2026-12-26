@@ -14,6 +14,8 @@
   4. 元コードのノード種別（0:固定, 1:拡大, 2:縮小）に変換する     … このファイル
        外周は固定(0)、マップ1 -> 拡大(1)、マップ0 -> 縮小(2)
   5. 行列計算で各ノードの変形後の位置を求める（順写像）          … poisson_asap_solver.py
+       （変更）solver="weighted" のときは、ASAP なしの重み付きポアソン＋制約で求める
+               … weighted/solver.py（下の【変更（solver の切り替え）】）
   6. 逆写像（出力の各画素が参照する元画像の座標）を作る          … poisson_asap_remap.py
        -> cv2.remap(元画像, map_x, map_y, ...) で非一様縮小した画像が得られる
 
@@ -39,6 +41,15 @@
   つまり「上にあった点と下にあった点（左右でも同様）の位置関係が入れ替わった」状態で、
   三角形の符号付き面積が 0 以下になることで判定する（count_folds / triangle_areas）。
 
+【変更（solver の切り替え）】
+  build_forward_map の solver で、手順5 の解き方を選ぶ。
+      asap     : これまでどおり ポアソン＋ASAP（poisson_asap_solver.deform_mesh。既定）
+      weighted : 重み付きポアソン＋追い越し禁止・4隅外積の制約
+                 （weighted/solver.py の deform_mesh_weighted）。ASAP 項はなく、w_target, w_asap は使わない。
+                 辺の重みや制約の設定は weighted_opts（dict）で渡す（例: {"w_expand": 10.0, "constraint": "both"}）。
+  weighted の解き方の記録（窓の数、最後まで制約を満たせなかった箇所の数、時間）は
+  ForwardMap.solve_info に入る（asap のときは None）。
+
 置き場所: projects/Edge_poisson_asap/edge_poisson_asap/（パッケージ）
 動作確認: projects/Edge_poisson_asap/ で
             python -m edge_poisson_asap.poisson_asap_warp
@@ -58,6 +69,11 @@ import numpy as np
 # 同じパッケージ（edge_poisson_asap/）内のファイルを相対 import する
 from .poisson_asap_solver import EXPAND, SHRINK, FIXED, border_mask, deform_mesh
 from .poisson_asap_remap import build_inverse_map
+# 変更: 重み付きポアソン＋制約の solver（solver="weighted" のとき使う）
+from .weighted.solver import deform_mesh_weighted
+
+# 変更: 手順5 の解き方の選択肢
+SOLVERS = ("asap", "weighted")
 
 # メッシュの可視化（show_img=True のとき）の保存先: このファイルと同じ場所の debug_mesh/
 DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug_mesh")
@@ -340,11 +356,13 @@ class ForwardMap:
     dst: np.ndarray         # (N, M, 2) 各ノードの変形後の位置 (x, y)（内容サイズの画素座標）
     n_fold: int             # 裏返った三角形の数（0 が正常）
     min_area: float         # 最小の符号付き面積
+    solve_info: dict = None # 変更: 追加。solver="weighted" の記録（窓の数・残った違反・時間）。asap は None
 
 
 def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
                       scale_expand=2.0, scale_shrink=0.5, w_target=1.0, w_asap=1.0,
-                      name=None, show_img=False, in_size=None, save_dir=None):
+                      name=None, show_img=False, in_size=None, save_dir=None,
+                      solver="asap", weighted_opts=None):
     """
     region_map: get_expand_region の出力。0/1 マップ（0:縮小, 1:拡大）
                 （変更）元画像と同じ大きさでなくてもよい（in_size を参照）
@@ -358,6 +376,10 @@ def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
                 縮めた画像から作ったマップを渡すときは必ず指定する
                 （指定しないと、マップの大きさを元画像と取り違えて src がずれる）
     save_dir  : （変更: 追加）可視化の保存先（親ディレクトリ）。None ならこれまでどおり DEBUG_DIR
+    solver    : （変更: 追加）手順5 の解き方。"asap"（既定。これまでどおり）か "weighted"
+    weighted_opts: （変更: 追加）solver="weighted" のときに deform_mesh_weighted へ渡す設定の dict
+                （w_expand, w_shrink, w_mix, constraint, min_area_ratio, min_edge_ratio, tile, margin など）。
+                None なら deform_mesh_weighted の既定値。w_target, w_asap は使われない
     使用例:
         region_map = get_expand_region(img)
         fmap = build_forward_map(region_map, box_size=(800, 800))
@@ -366,7 +388,12 @@ def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
         fmap = build_forward_map(small_region_map, in_size=img.shape[:2])
         # （変更）可視化を指定した場所に保存する場合
         fmap = build_forward_map(region_map, name="0000001", show_img=True, save_dir="out/")
+        # （変更）重み付きポアソン＋制約で解く場合
+        fmap = build_forward_map(region_map, solver="weighted",
+                                 weighted_opts={"w_expand": 10.0, "constraint": "both"})
     """
+    if solver not in SOLVERS:
+        raise ValueError(f"solver は {SOLVERS} のどれかです（指定: {solver}）")
     # 変更: 元画像の大きさはマップからではなく in_size から取る（マップは縮めた画像のものでもよい）
     in_h, in_w = in_size if in_size is not None else region_map.shape[:2]
     # 手順2: 枠に収まる縮小後のサイズ（= メッシュのサイズ）を決める
@@ -375,15 +402,22 @@ def build_forward_map(region_map, box_size=(800, 800), thresh=0.5,
     small_map = resize_region_map(region_map, out_h, out_w, thresh)
     # 手順4: 0/1 マップを元コードのノード種別（0:固定, 1:拡大, 2:縮小）に直す
     node_types = to_node_types(small_map)
-    # 手順5: ポアソン＋ASAP の行列計算で、各ノードの変形後の位置 dst を求める
-    _, dst = deform_mesh((out_h, out_w), node_types, scale_expand, scale_shrink,
-                         w_target, w_asap)
+    # 手順5: 行列計算で、各ノードの変形後の位置 dst を求める
+    #   変更: solver で解き方を切り替える（asap: これまでどおり / weighted: 重み付きポアソン＋制約）
+    solve_info = None
+    if solver == "asap":
+        _, dst = deform_mesh((out_h, out_w), node_types, scale_expand, scale_shrink,
+                             w_target, w_asap)
+    else:
+        _, dst, solve_info = deform_mesh_weighted((out_h, out_w), node_types, scale_expand,
+                                                  scale_shrink, **(weighted_opts or {}))
     # 各ノードの元画像上の位置 src（一様縮小と同じ対応。変形とは無関係に決まる）
     src = node_src_coords(in_h, in_w, out_h, out_w)
     # 裏返りの確認
     n_fold, min_area = count_folds(dst)
     fmap = ForwardMap(in_size=(in_h, in_w), content_size=(out_h, out_w), scale=scale,
-                      node_types=node_types, src=src, dst=dst, n_fold=n_fold, min_area=min_area)
+                      node_types=node_types, src=src, dst=dst, n_fold=n_fold, min_area=min_area,
+                      solve_info=solve_info)   # 変更: weighted の記録を残す
     # デバッグ用: メッシュと裏返りの可視化を保存する
     if show_img:
         vis_name = name if name is not None else "mesh"
@@ -435,6 +469,14 @@ def run_and_visualize():
     print(f"内容サイズのマップ（{out_w}x{out_h}）を in_size 付きで渡した場合: "
           f"内容 {fmap_small.content_size[1]}x{fmap_small.content_size[0]}, "
           f"src が元画像サイズのマップと一致={same_src}, 裏返り={fmap_small.n_fold}")
+
+    # （変更: 追加）solver="weighted"（重み付きポアソン＋制約）でも同じマップを解き、裏返りと時間を比べる
+    for opts in ({"constraint": "none"}, {"constraint": "both"}, {"w_expand": 10.0, "constraint": "both"}):
+        t0 = time.perf_counter()
+        fmap_w = build_forward_map(region, solver="weighted", weighted_opts=opts)
+        info = fmap_w.solve_info
+        print(f"solver=weighted {opts}: {time.perf_counter() - t0:.2f}s, 裏返り={fmap_w.n_fold}, "
+              f"最後まで制約を満たせなかった箇所={info['n_bad_after']}, 窓={info['n_windows']}")
 
     # メッシュと裏返りの可視化（show_img=True と同じ処理）を最後の1枚で確認する -> debug_mesh/ に保存
     print(f"メッシュの可視化を保存しました: {save_mesh_debug(fmap, 'dummy')}")
