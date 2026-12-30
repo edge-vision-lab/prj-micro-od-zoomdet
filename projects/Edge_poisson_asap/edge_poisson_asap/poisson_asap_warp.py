@@ -84,13 +84,15 @@ DEBUG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug_mesh
 # ===========================================================================
 def compute_content_size(in_h, in_w, box_size=(800, 800)):
     """
-    枠 box_size = (幅, 高さ) に収まる最大サイズまで、縦横比を保って拡大縮小したサイズ。
+    枠 box_size に収まる最大サイズまで、縦横比を保って拡大縮小したサイズ。
     丸め方は mmcv の rescale_size と同じ int(x * scale + 0.5)。
     （元画像が枠より小さい場合は拡大になる。VisDrone では 480x360 の1枚が該当）
+    変更: 枠を (幅, 高さ) の固定ではなく (長辺, 短辺) として扱う（mmdet の Resize と同じ）。
+          縦長の画像では枠も縦長になる。正方形の枠と横長の画像では、結果は以前と同じ
     Returns: (out_h, out_w, scale)
     """
-    box_w, box_h = box_size
-    scale = min(box_w / in_w, box_h / in_h)
+    box_long, box_short = max(box_size), min(box_size)
+    scale = min(box_long / max(in_h, in_w), box_short / min(in_h, in_w))
     return int(in_h * scale + 0.5), int(in_w * scale + 0.5), scale
 
 
