@@ -9,6 +9,12 @@
         --out-dir work_dirs/eval_visdrone_poisson_asap_mean3 \
         --json-out fact.json
 
+    python projects/Edge_poisson_asap/tools/calc_magnification.py 
+        --warp-dir data_ann/SeaDronesSee_poisson_asap_2-05_cgp1/val \
+        --hist mag_hist.png --csv mag_per_object.csv \
+        --out-dir work_dirs/yolox_tiny_sds/eval_poisson_asap_2-05_cgp1/mag/ \
+        --json-out fact.json
+
 【変更（複数の分割をまとめて計算）】
   - --warp-dir に複数のフォルダを並べて指定できるようにした（train・val・test など）。
     各フォルダの物体をすべて合わせて、1つの統計・ヒストグラム・CSV にする。
@@ -293,7 +299,7 @@ def save_histogram(records, metric, path, bins, log_x, hist_range, log):
     if log_x:
         ax.set_xscale('log')
     ax.set_xlim(lo, hi)  # 手法間で見比べられるよう横軸を固定する
-    ax.set_ylim(0, 5000)  #  縦軸の最大値を4500に固定
+    ax.set_ylim(0, 7000)  #  縦軸の最大値を固定
     ax.set_xlabel(metric)
     ax.set_ylabel('count')
     ax.grid(axis='y', linestyle='--', alpha=0.5)
