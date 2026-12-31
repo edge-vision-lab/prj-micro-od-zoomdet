@@ -29,9 +29,22 @@
   - --dataset-dir NAME=PATH で，データセットごとの場所を個別に指定できるようにした
     （指定しなければ これまでどおり <data-root>/<dataset名>）．
 
+【変更（満遍なく選ぶ: --sampling balanced）】
+  - 画像の選び方を --sampling で切り替えられるようにした．
+      random   : これまでどおり，シャッフルして先頭から取る（既定．以前と同じ画像が選ばれる）
+      balanced : 物体のクラスとサイズが満遍なく入るように選ぶ（balanced_sampling.py）
+  - サイズは，最終評価の AP_s / AP_m / AP_l と同じく，元画像での大きさ（COCO の区分）で分ける．
+  - balanced は SeaDronesSee と HERIDAL だけに対応（VisDrone2019 は未対応なのでエラーにする）．
+  - そのため ImageRecord に，物体ごとのクラス名・元画像の大きさ・撮影場所を足した．
+  - 選んだ画像の内訳を画面と meta.json（sampling, sampling_summary）に残す．
+
 使い方の例（projects/Edge_poisson_asap/ で実行）:
   python -m cgp.prepare_data --datasets SeaDronesSee HERIDAL \
       --data-root ../../data --num-train-images 30 --num-val-images 15
+  満遍なく選ぶ場合（既存の data_ann/CGP を消さないよう，出力先を分ける）:
+  python -m cgp.prepare_data --datasets SeaDronesSee HERIDAL --data-root ../../data \
+      --sampling balanced --num-train-images 30 --num-val-images 50 \
+      --output-dir ../../data_ann/CGP_balanced
 """
 
 import argparse
@@ -39,12 +52,24 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import random
+import re
 import shutil
 from typing import Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
 
 import cv2
 import numpy as np
+
+# 変更: 満遍なく選ぶ処理（同じパッケージ内）
+from .balanced_sampling import (
+    SIZE_EDGES,
+    ImageItem,
+    compute_resized_edges,
+    find_missing,
+    format_summary,
+    select_balanced,
+    summarize,
+)
 
 
 SUPPORTED_DATASETS: Tuple[str, ...] = ("VisDrone2019", "SeaDronesSee", "HERIDAL")
@@ -72,6 +97,10 @@ class ImageRecord:
     image_path: Path
     valid_boxes: Tuple[Box, ...]
     ignore_boxes: Tuple[Box, ...]
+    # 変更: 以下は満遍なく選ぶとき（--sampling balanced）だけに使う
+    valid_labels: Tuple[str, ...] = ()           # valid_boxes と同じ順のクラス名
+    image_size: Optional[Tuple[int, int]] = None # 元画像の (幅, 高さ)．分からなければ None
+    scene: str = ""                              # 撮影場所・動画の名前（似た画像を避けるため）
 
 
 # =====================================================================
@@ -169,6 +198,23 @@ def load_visdrone_splits(
     return train_records, val_records
 
 
+def _seadronessee_scene(im: Dict) -> str:
+    """
+    （変更: 追加）COCO JSON の画像情報から，元の動画の名前を返す．
+    video（動画名）を優先し，無ければ folder_name，video_id の順に使う．どれも無ければ空文字．
+    video と folder_name は，source の中にある場合と，画像情報の直下にある場合の両方を調べる．
+    """
+    src = im.get("source")
+    places = (src, im) if isinstance(src, dict) else (im,)
+    for key in ("video", "folder_name"):
+        for d in places:
+            if d.get(key):
+                return str(d[key])
+    if im.get("video_id") is not None:
+        return f"video{im['video_id']}"
+    return ""
+
+
 def _load_seadronessee_split(dataset_dir: Path, split: str) -> List[ImageRecord]:
     """SeaDronesSeeの公式 split (train / val) のCOCO JSONを読み込む．"""
     ann_path = dataset_dir / "annotations" / f"instances_{split}.json"
@@ -182,7 +228,9 @@ def _load_seadronessee_split(dataset_dir: Path, split: str) -> List[ImageRecord]
     with ann_path.open("r", encoding="utf-8") as f:
         coco = json.load(f)
 
+    cat_names = {int(c["id"]): str(c["name"]) for c in coco.get("categories", [])}  # 変更: クラス名
     valid_map: Dict[int, List[Box]] = {}
+    label_map: Dict[int, List[str]] = {}   # 変更: valid_map と同じ順のクラス名
     ignore_map: Dict[int, List[Box]] = {}
 
     for ann in coco.get("annotations", []):
@@ -207,6 +255,7 @@ def _load_seadronessee_split(dataset_dir: Path, split: str) -> List[ImageRecord]
             ignore_map.setdefault(img_id, []).append((x, y, w, h))
         else:
             valid_map.setdefault(img_id, []).append((x, y, w, h))
+            label_map.setdefault(img_id, []).append(cat_names.get(cat_id, f"id{cat_id}"))
 
     records: List[ImageRecord] = []
     images_sorted = sorted(coco.get("images", []), key=lambda im: str(im.get("file_name", "")))
@@ -225,10 +274,110 @@ def _load_seadronessee_split(dataset_dir: Path, split: str) -> List[ImageRecord]
                 image_path=img_path,
                 valid_boxes=tuple(vboxes),
                 ignore_boxes=tuple(iboxes),
+                # 変更: 満遍なく選ぶための情報
+                valid_labels=tuple(label_map[img_id]),
+                image_size=(
+                    (int(im["width"]), int(im["height"]))
+                    if im.get("width") and im.get("height") else None
+                ),
+                scene=_seadronessee_scene(im),
             )
         )
 
     return records
+
+
+@dataclass
+class BalanceConfig:
+    """（変更: 追加）満遍なく選ぶときの設定と，選んだ結果の内訳"""
+    max_side: int                      # リサイズ後の長辺（リサイズ後に残る物体を調べるため）
+    size_divisor: int
+    min_box_size: int                  # これ未満の物体は評価に使われないので，個数に数えない
+    summary: Optional[Dict] = None     # 選んだ画像の内訳（meta.json に残す）
+
+
+def _make_image_item(record: ImageRecord, cfg: BalanceConfig) -> Optional[ImageItem]:
+    """
+    （変更: 追加）選ぶときに使う情報を1枚分作る．サイズ区分には元画像での大きさを使う．
+    リサイズ後の大きさは process_split と同じ計算で求め，残る物体の判定と参考表示に使う．
+    リサイズ後に min_box_size 以上の物体が1個も無ければ None（process_split でも除かれる画像）．
+    """
+    size = record.image_size
+    if size is None:
+        # アノテーションに画像の大きさが無いときだけ，画像を読んで調べる
+        img = cv2.imread(str(record.image_path))
+        if img is None:
+            return None
+        size = (img.shape[1], img.shape[0])
+    orig_w, orig_h = size
+    new_w, new_h = compute_resized_shape(orig_w, orig_h, cfg.max_side, cfg.size_divisor)
+
+    labels: List[str] = []
+    sizes: List[float] = []           # 元画像での大きさ
+    resized_sizes: List[float] = []   # リサイズ後の大きさ
+    for box, label in zip(record.valid_boxes, record.valid_labels):
+        scaled = scale_box(box, new_w / float(orig_w), new_h / float(orig_h), new_w, new_h)
+        if scaled is None or min(scaled[2], scaled[3]) < cfg.min_box_size:
+            continue
+        labels.append(label)
+        sizes.append(float(np.sqrt(box[2] * box[3])))
+        resized_sizes.append(float(np.sqrt(scaled[2] * scaled[3])))
+    if not labels:
+        return None
+    return ImageItem(
+        labels=tuple(labels),
+        sizes=tuple(sizes),
+        resized_sizes=tuple(resized_sizes),
+        scene=record.scene,
+    )
+
+
+def _split_balanced(
+    train_all: List[ImageRecord],
+    num_train: int,
+    num_val: int,
+    rng: random.Random,
+    tag: str,
+    cfg: BalanceConfig,
+) -> Tuple[List[ImageRecord], List[ImageRecord]]:
+    """
+    （変更: 追加）クラスとサイズが満遍なく入るように，学習用と選択用を重ならないよう選ぶ．
+    選んだ画像の内訳を画面に出し，cfg.summary に入れる．
+    """
+    pairs = [(rec, _make_image_item(rec, cfg)) for rec in train_all]
+    records = [rec for rec, item in pairs if item is not None]
+    items = [item for _, item in pairs if item is not None]
+    if not items:
+        raise RuntimeError(f"[{tag}] 選べる画像がありません．")
+    if len(items) < num_train + num_val:
+        print(
+            f"[WARN] [{tag}] 選べる画像({len(items)}枚)が指定総数({num_train + num_val}枚)より"
+            "少ないため，利用可能な範囲で選びます．"
+        )
+    if len({it.scene for it in items}) <= 1:
+        print(f"[WARN] [{tag}] 撮影場所・動画を区別できないため，似た画像が続けて選ばれる可能性があります．")
+
+    train_idx, val_idx, class_names = select_balanced(items, num_train, num_val, rng)
+
+    resized_edges = compute_resized_edges(items)
+    print(
+        f"[INFO] [{tag}] 満遍なく選んだ結果 "
+        f"(サイズ: 元画像の√(幅×高さ)で {SIZE_EDGES[0]:.0f}px, {SIZE_EDGES[1]:.0f}px で区分 / "
+        f"参考の縮小後: {resized_edges[0]:.1f}px, {resized_edges[1]:.1f}px で区分)"
+    )
+    cfg.summary = {"size_edges_px": list(SIZE_EDGES), "resized_edges_px": resized_edges}
+    for key, title, idx in (
+        ("all", "公式train全体", range(len(items))),
+        ("train", "学習用", train_idx),
+        ("val", "選択用", val_idx),
+    ):
+        part = summarize([items[i] for i in idx], class_names, resized_edges)
+        cfg.summary[key] = part
+        print(format_summary(title, part))
+        missing = find_missing(cfg.summary["all"], part)
+        if missing:
+            print(f"[WARN] [{tag}] {title}に 1 個も無い区分があります: {', '.join(missing)}")
+    return [records[i] for i in train_idx], [records[i] for i in val_idx]
 
 
 def _split_official_train(
@@ -237,11 +386,16 @@ def _split_official_train(
     num_val: int,
     rng: random.Random,
     tag: str,
+    balance: Optional["BalanceConfig"] = None,
 ) -> Tuple[List[ImageRecord], List[ImageRecord]]:
     """
     （変更: 追加）公式 train だけを，CGP の学習用と選択用（出力の val/）に重ならないよう分ける．
     公式 val / test は検出器の評価に使うので，CGP では読み込まない（データリーク防止）．
+    変更: balance を渡すと，クラスとサイズが満遍なく入るように選ぶ．渡さなければ従来どおり乱数で選ぶ．
     """
+    if balance is not None:
+        return _split_balanced(train_all, num_train, num_val, rng, tag, balance)
+
     rng.shuffle(train_all)
     req_total = num_train + num_val
     if len(train_all) < req_total:
@@ -258,28 +412,41 @@ def load_seadronessee_splits(
     num_train: int,
     num_val: int,
     rng: random.Random,
+    balance: Optional[BalanceConfig] = None,   # 変更: 渡すと満遍なく選ぶ
 ) -> Tuple[List[ImageRecord], List[ImageRecord]]:
     """
     変更: 公式 train だけから，CGP の学習用と選択用をサンプリングする．
     （公式 val は検出器の評価に使うため読み込まない．以前は公式 val を選択用にしていた）
     """
     train_all = _load_seadronessee_split(dataset_dir, "train")
-    return _split_official_train(train_all, num_train, num_val, rng, "SeaDronesSee")
+    return _split_official_train(train_all, num_train, num_val, rng, "SeaDronesSee", balance)
 
 
-def parse_voc_xml(xml_path: Path) -> Tuple[List[Box], List[Box]]:
+def parse_voc_xml(
+    xml_path: Path,
+) -> Tuple[List[Box], List[Box], List[str], Optional[Tuple[int, int]]]:
     """
     Pascal VOC XMLアノテーションをパースする．
       - difficult == 1: ignore_boxes
       - それ以外: valid_boxes
+    変更: valid_boxes と同じ順のクラス名と，画像の (幅, 高さ)（無ければ None）も返す．
     """
     valid_boxes: List[Box] = []
     ignore_boxes: List[Box] = []
+    valid_labels: List[str] = []
+    image_size: Optional[Tuple[int, int]] = None
 
     if not xml_path.exists():
-        return valid_boxes, ignore_boxes
+        return valid_boxes, ignore_boxes, valid_labels, image_size
 
     root = ET.parse(xml_path).getroot()
+    try:
+        img_w = int(root.findtext("size/width", "0"))
+        img_h = int(root.findtext("size/height", "0"))
+        if img_w > 0 and img_h > 0:
+            image_size = (img_w, img_h)
+    except ValueError:
+        pass   # 数値でなければ None のまま（後で画像を読んで調べる）
     for obj in root.findall("object"):
         bb = obj.find("bndbox")
         if bb is None:
@@ -303,8 +470,14 @@ def parse_voc_xml(xml_path: Path) -> Tuple[List[Box], List[Box]]:
             ignore_boxes.append((xmin, ymin, w, h))
         else:
             valid_boxes.append((xmin, ymin, w, h))
+            valid_labels.append((obj.findtext("name") or "object").strip())
 
-    return valid_boxes, ignore_boxes
+    return valid_boxes, ignore_boxes, valid_labels, image_size
+
+
+def _heridal_scene(img_id: str) -> str:
+    """（変更: 追加）画像名の末尾の番号を除いた部分を撮影場所とみなす（例: train_ABC_0001 -> train_ABC）．"""
+    return re.sub(r"[_\-]?\d+$", "", img_id)
 
 
 def _load_heridal_split(dataset_dir: Path, split: str) -> List[ImageRecord]:
@@ -329,7 +502,7 @@ def _load_heridal_split(dataset_dir: Path, split: str) -> List[ImageRecord]:
     records: List[ImageRecord] = []
     for img_id in sorted(image_ids):
         ann_path = ann_dir / f"{img_id}.xml"
-        valid_boxes, ignore_boxes = parse_voc_xml(ann_path)
+        valid_boxes, ignore_boxes, valid_labels, image_size = parse_voc_xml(ann_path)
         if not valid_boxes:
             continue
 
@@ -351,6 +524,10 @@ def _load_heridal_split(dataset_dir: Path, split: str) -> List[ImageRecord]:
                 image_path=img_path,
                 valid_boxes=tuple(valid_boxes),
                 ignore_boxes=tuple(ignore_boxes),
+                # 変更: 満遍なく選ぶための情報
+                valid_labels=tuple(valid_labels),
+                image_size=image_size,
+                scene=_heridal_scene(img_id),
             )
         )
 
@@ -362,13 +539,14 @@ def load_heridal_splits(
     num_train: int,
     num_val: int,
     rng: random.Random,
+    balance: Optional[BalanceConfig] = None,   # 変更: 渡すと満遍なく選ぶ
 ) -> Tuple[List[ImageRecord], List[ImageRecord]]:
     """
     変更: 公式 train だけから，CGP の学習用と選択用をサンプリングする．
     （公式 val / test は検出器の学習中の評価・最終評価に使うため読み込まない）
     """
     train_all = _load_heridal_split(dataset_dir, "train")
-    return _split_official_train(train_all, num_train, num_val, rng, "HERIDAL")
+    return _split_official_train(train_all, num_train, num_val, rng, "HERIDAL", balance)
 
 
 # =====================================================================
@@ -637,6 +815,13 @@ def main() -> None:
         default=2,
         help="リサイズ後に有効BBoxとみなす最小の幅・高さ(px)",
     )
+    parser.add_argument(
+        "--sampling",
+        type=str,
+        default="random",
+        choices=("random", "balanced"),
+        help="（変更: 追加）画像の選び方．random: 従来どおり乱数 / balanced: クラスとサイズを満遍なく",
+    )
     parser.add_argument("--seed", type=int, default=42, help="乱数シード")
     parser.add_argument(
         "--no-clean",
@@ -655,6 +840,9 @@ def main() -> None:
         )
 
     selected_datasets = list(dict.fromkeys(args.datasets))
+    # 変更: 対応していないデータセットは，前のデータセットを処理し終える前に止める
+    if args.sampling == "balanced" and "VisDrone2019" in selected_datasets:
+        raise ValueError("--sampling balanced は VisDrone2019 に対応していません．--datasets で除いてください．")
     clean = not args.no_clean
     dir_overrides = parse_dataset_dirs(args.dataset_dir)   # 変更: 個別指定された場所
 
@@ -670,7 +858,12 @@ def main() -> None:
 
         print(
             f"\n[INFO] データセット読み込み中: {ds_name} ({ds_dir}) "
-            f"[max_side={args.max_side}, divisor={args.size_divisor}]"
+            f"[max_side={args.max_side}, divisor={args.size_divisor}, sampling={args.sampling}]"
+        )
+        # 変更: 満遍なく選ぶときの設定（random なら None のままで，選び方は従来と同じ）
+        balance = (
+            BalanceConfig(args.max_side, args.size_divisor, args.min_box_size)
+            if args.sampling == "balanced" else None
         )
         if ds_name == "VisDrone2019":
             train_records, val_records = load_visdrone_splits(
@@ -678,11 +871,11 @@ def main() -> None:
             )
         elif ds_name == "SeaDronesSee":
             train_records, val_records = load_seadronessee_splits(
-                ds_dir, args.num_train_images, args.num_val_images, ds_rng
+                ds_dir, args.num_train_images, args.num_val_images, ds_rng, balance
             )
         elif ds_name == "HERIDAL":
             train_records, val_records = load_heridal_splits(
-                ds_dir, args.num_train_images, args.num_val_images, ds_rng
+                ds_dir, args.num_train_images, args.num_val_images, ds_rng, balance
             )
         else:
             raise ValueError(f"未対応のデータセットです: {ds_name}")
@@ -718,6 +911,9 @@ def main() -> None:
             # 変更: 選択用 (val/) を何から作ったか．official_train なら公式 val / test は未使用
             "select_source": SELECT_SOURCE[ds_name],
             "dataset_dir": str(ds_dir),
+            # 変更: 画像の選び方と，balanced のときの内訳（random なら None）
+            "sampling": args.sampling,
+            "sampling_summary": balance.summary if balance is not None else None,
         }
         with (ds_out_dir / "meta.json").open("w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2, ensure_ascii=False)
