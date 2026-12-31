@@ -29,22 +29,24 @@
   - --dataset-dir NAME=PATH で，データセットごとの場所を個別に指定できるようにした
     （指定しなければ これまでどおり <data-root>/<dataset名>）．
 
-【変更（満遍なく選ぶ: --sampling balanced）】
+【変更（画像の選び方: --sampling）】
   - 画像の選び方を --sampling で切り替えられるようにした．
       random   : これまでどおり，シャッフルして先頭から取る（既定．以前と同じ画像が選ばれる）
-      balanced : 物体のクラスとサイズが満遍なく入るように選ぶ（balanced_sampling.py）
+      proportional : クラス・サイズ・撮影場所などの割合を，公式 train 全体に合わせて選ぶ（今回の変更で追加）
+      balanced : 物体のクラスとサイズが満遍なく入るように選ぶ
+      （proportional と balanced の中身は balanced_sampling.py）
   - サイズは，最終評価の AP_s / AP_m / AP_l と同じく，元画像での大きさ（COCO の区分）で分ける．
-  - balanced は SeaDronesSee と HERIDAL だけに対応（VisDrone2019 は未対応なのでエラーにする）．
+  - proportional と balanced は SeaDronesSee と HERIDAL だけに対応（VisDrone2019 は未対応なのでエラーにする）．
   - そのため ImageRecord に，物体ごとのクラス名・元画像の大きさ・撮影場所を足した．
   - 選んだ画像の内訳を画面と meta.json（sampling, sampling_summary）に残す．
 
 使い方の例（projects/Edge_poisson_asap/ で実行）:
   python -m cgp.prepare_data --datasets SeaDronesSee HERIDAL \
       --data-root ../../data --num-train-images 30 --num-val-images 15
-  満遍なく選ぶ場合（既存の data_ann/CGP を消さないよう，出力先を分ける）:
+  公式 train 全体の割合に合わせて選ぶ場合（既存の data_ann/CGP を消さないよう，出力先を分ける）:
   python -m cgp.prepare_data --datasets SeaDronesSee HERIDAL --data-root ../../data \
-      --sampling balanced --num-train-images 30 --num-val-images 50 \
-      --output-dir ../../data_ann/CGP_balanced
+      --sampling proportional --num-train-images 30 --num-val-images 50 \
+      --output-dir ../../data_ann/CGP_proportional
 """
 
 import argparse
@@ -60,7 +62,7 @@ import xml.etree.ElementTree as ET
 import cv2
 import numpy as np
 
-# 変更: 満遍なく選ぶ処理（同じパッケージ内）
+# 変更: クラスとサイズを考えて選ぶ処理（同じパッケージ内）
 from .balanced_sampling import (
     SIZE_EDGES,
     ImageItem,
@@ -68,6 +70,7 @@ from .balanced_sampling import (
     find_missing,
     format_summary,
     select_balanced,
+    select_proportional,
     summarize,
 )
 
@@ -97,7 +100,7 @@ class ImageRecord:
     image_path: Path
     valid_boxes: Tuple[Box, ...]
     ignore_boxes: Tuple[Box, ...]
-    # 変更: 以下は満遍なく選ぶとき（--sampling balanced）だけに使う
+    # 変更: 以下は --sampling が proportional / balanced のときだけに使う
     valid_labels: Tuple[str, ...] = ()           # valid_boxes と同じ順のクラス名
     image_size: Optional[Tuple[int, int]] = None # 元画像の (幅, 高さ)．分からなければ None
     scene: str = ""                              # 撮影場所・動画の名前（似た画像を避けるため）
@@ -274,7 +277,7 @@ def _load_seadronessee_split(dataset_dir: Path, split: str) -> List[ImageRecord]
                 image_path=img_path,
                 valid_boxes=tuple(vboxes),
                 ignore_boxes=tuple(iboxes),
-                # 変更: 満遍なく選ぶための情報
+                # 変更: クラスとサイズを考えて選ぶための情報
                 valid_labels=tuple(label_map[img_id]),
                 image_size=(
                     (int(im["width"]), int(im["height"]))
@@ -289,7 +292,8 @@ def _load_seadronessee_split(dataset_dir: Path, split: str) -> List[ImageRecord]
 
 @dataclass
 class BalanceConfig:
-    """（変更: 追加）満遍なく選ぶときの設定と，選んだ結果の内訳"""
+    """（変更: 追加）proportional / balanced で選ぶときの設定と，選んだ結果の内訳"""
+    mode: str                          # "proportional" または "balanced"
     max_side: int                      # リサイズ後の長辺（リサイズ後に残る物体を調べるため）
     size_divisor: int
     min_box_size: int                  # これ未満の物体は評価に使われないので，個数に数えない
@@ -341,7 +345,7 @@ def _split_balanced(
     cfg: BalanceConfig,
 ) -> Tuple[List[ImageRecord], List[ImageRecord]]:
     """
-    （変更: 追加）クラスとサイズが満遍なく入るように，学習用と選択用を重ならないよう選ぶ．
+    （変更: 追加）クラスとサイズを考えて（cfg.mode の選び方で），学習用と選択用を重ならないよう選ぶ．
     選んだ画像の内訳を画面に出し，cfg.summary に入れる．
     """
     pairs = [(rec, _make_image_item(rec, cfg)) for rec in train_all]
@@ -357,11 +361,12 @@ def _split_balanced(
     if len({it.scene for it in items}) <= 1:
         print(f"[WARN] [{tag}] 撮影場所・動画を区別できないため，似た画像が続けて選ばれる可能性があります．")
 
-    train_idx, val_idx, class_names = select_balanced(items, num_train, num_val, rng)
+    select = select_proportional if cfg.mode == "proportional" else select_balanced
+    train_idx, val_idx, class_names = select(items, num_train, num_val, rng)
 
     resized_edges = compute_resized_edges(items)
     print(
-        f"[INFO] [{tag}] 満遍なく選んだ結果 "
+        f"[INFO] [{tag}] {cfg.mode} で選んだ結果 "
         f"(サイズ: 元画像の√(幅×高さ)で {SIZE_EDGES[0]:.0f}px, {SIZE_EDGES[1]:.0f}px で区分 / "
         f"参考の縮小後: {resized_edges[0]:.1f}px, {resized_edges[1]:.1f}px で区分)"
     )
@@ -391,7 +396,7 @@ def _split_official_train(
     """
     （変更: 追加）公式 train だけを，CGP の学習用と選択用（出力の val/）に重ならないよう分ける．
     公式 val / test は検出器の評価に使うので，CGP では読み込まない（データリーク防止）．
-    変更: balance を渡すと，クラスとサイズが満遍なく入るように選ぶ．渡さなければ従来どおり乱数で選ぶ．
+    変更: balance を渡すと，クラスとサイズを考えて選ぶ．渡さなければ従来どおり乱数で選ぶ．
     """
     if balance is not None:
         return _split_balanced(train_all, num_train, num_val, rng, tag, balance)
@@ -412,7 +417,7 @@ def load_seadronessee_splits(
     num_train: int,
     num_val: int,
     rng: random.Random,
-    balance: Optional[BalanceConfig] = None,   # 変更: 渡すと満遍なく選ぶ
+    balance: Optional[BalanceConfig] = None,   # 変更: 渡すとクラスとサイズを考えて選ぶ
 ) -> Tuple[List[ImageRecord], List[ImageRecord]]:
     """
     変更: 公式 train だけから，CGP の学習用と選択用をサンプリングする．
@@ -524,7 +529,7 @@ def _load_heridal_split(dataset_dir: Path, split: str) -> List[ImageRecord]:
                 image_path=img_path,
                 valid_boxes=tuple(valid_boxes),
                 ignore_boxes=tuple(ignore_boxes),
-                # 変更: 満遍なく選ぶための情報
+                # 変更: クラスとサイズを考えて選ぶための情報
                 valid_labels=tuple(valid_labels),
                 image_size=image_size,
                 scene=_heridal_scene(img_id),
@@ -539,7 +544,7 @@ def load_heridal_splits(
     num_train: int,
     num_val: int,
     rng: random.Random,
-    balance: Optional[BalanceConfig] = None,   # 変更: 渡すと満遍なく選ぶ
+    balance: Optional[BalanceConfig] = None,   # 変更: 渡すとクラスとサイズを考えて選ぶ
 ) -> Tuple[List[ImageRecord], List[ImageRecord]]:
     """
     変更: 公式 train だけから，CGP の学習用と選択用をサンプリングする．
@@ -819,8 +824,9 @@ def main() -> None:
         "--sampling",
         type=str,
         default="random",
-        choices=("random", "balanced"),
-        help="（変更: 追加）画像の選び方．random: 従来どおり乱数 / balanced: クラスとサイズを満遍なく",
+        choices=("random", "proportional", "balanced"),
+        help="（変更: 追加）画像の選び方．random: 従来どおり乱数 / "
+             "proportional: クラスとサイズなどを公式trainの割合に合わせる / balanced: クラスとサイズを満遍なく",
     )
     parser.add_argument("--seed", type=int, default=42, help="乱数シード")
     parser.add_argument(
@@ -841,8 +847,8 @@ def main() -> None:
 
     selected_datasets = list(dict.fromkeys(args.datasets))
     # 変更: 対応していないデータセットは，前のデータセットを処理し終える前に止める
-    if args.sampling == "balanced" and "VisDrone2019" in selected_datasets:
-        raise ValueError("--sampling balanced は VisDrone2019 に対応していません．--datasets で除いてください．")
+    if args.sampling != "random" and "VisDrone2019" in selected_datasets:
+        raise ValueError(f"--sampling {args.sampling} は VisDrone2019 に対応していません．--datasets で除いてください．")
     clean = not args.no_clean
     dir_overrides = parse_dataset_dirs(args.dataset_dir)   # 変更: 個別指定された場所
 
@@ -860,10 +866,10 @@ def main() -> None:
             f"\n[INFO] データセット読み込み中: {ds_name} ({ds_dir}) "
             f"[max_side={args.max_side}, divisor={args.size_divisor}, sampling={args.sampling}]"
         )
-        # 変更: 満遍なく選ぶときの設定（random なら None のままで，選び方は従来と同じ）
+        # 変更: クラスとサイズを考えて選ぶときの設定（random なら None のままで，選び方は従来と同じ）
         balance = (
-            BalanceConfig(args.max_side, args.size_divisor, args.min_box_size)
-            if args.sampling == "balanced" else None
+            BalanceConfig(args.sampling, args.max_side, args.size_divisor, args.min_box_size)
+            if args.sampling != "random" else None
         )
         if ds_name == "VisDrone2019":
             train_records, val_records = load_visdrone_splits(
@@ -911,7 +917,7 @@ def main() -> None:
             # 変更: 選択用 (val/) を何から作ったか．official_train なら公式 val / test は未使用
             "select_source": SELECT_SOURCE[ds_name],
             "dataset_dir": str(ds_dir),
-            # 変更: 画像の選び方と，balanced のときの内訳（random なら None）
+            # 変更: 画像の選び方と，選んだ画像の内訳（random なら None）
             "sampling": args.sampling,
             "sampling_summary": balance.summary if balance is not None else None,
         }

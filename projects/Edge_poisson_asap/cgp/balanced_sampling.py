@@ -1,9 +1,23 @@
 #!/usr/bin/env python3
 """
-CGP の学習用・選択用の画像を，物体のクラスとサイズが満遍なく入るように選ぶ．
-prepare_data.py の --sampling balanced から使う．
+CGP の学習用・選択用の画像を，物体のクラスとサイズを考えて選ぶ．
+prepare_data.py の --sampling から使う．選び方は2通りある．
+  proportional : クラス・サイズなどの割合が，公式 train 全体の割合に近くなるように選ぶ（select_proportional）
+  balanced     : クラス・サイズの割合が，均等に近くなるように選ぶ（select_balanced）
 
-選び方（画像を1枚ずつ足していく．select_balanced）
+【変更】proportional を追加した．balanced で HERIDAL の medium を 93% から 52% に減らしたところ，
+        未使用の画像で測った被覆率が下がったため，元の割合に合わせる選び方を用意した．
+
+proportional の選び方（画像を1枚ずつ足していく）
+  候補の画像を1枚足したときに，次の5つの合計が最も小さくなる画像を選ぶ（重みはすべて 1）．
+    1〜4. 公式 train 全体の割合とのずれ（share_gap）
+          1. クラス  2. 元画像でのサイズ（COCO の区分）  3. 縮小後の大きさ（3等分の区分）
+          4. 撮影場所・動画（物体ではなく画像の枚数の割合）
+    5. 1枚あたりの物体数の平均の，公式 train 全体の平均からのずれ
+  3 を入れるのは，HERIDAL のように元画像でほとんどが medium だと，2 だけでは medium の中の偏りが
+  わからないため．乱数で選んでも平均すれば元の割合になるが，30枚では1回ごとに偏るので，それを減らす．
+
+balanced の選び方（画像を1枚ずつ足していく）
   候補の画像を1枚足したときに，次の5つの合計が最も小さくなる画像を選ぶ．
     1. クラスの偏り : 選んだ画像に写る物体の，クラスごとの個数の割合が均等からどれだけ離れているか
     2. サイズの偏り : 同じく，サイズ区分（small・medium・large）ごとの個数の割合の偏り
@@ -15,14 +29,14 @@ prepare_data.py の --sampling balanced から使う．
   3 を入れるのは，SeaDronesSee が動画のフレームなので，無いと似たフレームばかり選ぶおそれがあるため．
   4 を入れるのは，無いと均等にしやすい「物体が1〜2個の画像」ばかり選び，物体の総数が減って評価が不安定になるため．
 
-サイズ区分は，元画像での物体の大きさを COCO の基準で分ける（small < 32²，medium < 96²，large はそれ以上）．
+balanced のサイズ区分は，元画像での物体の大きさを COCO の基準で分ける（small < 32²，medium < 96²，large はそれ以上）．
 最終評価の AP_s / AP_m / AP_l が元画像の大きさで分けられるので，それとそろえるため．
 CGP が実際に処理するのは縮小後の画像なので，縮小後の大きさの内訳も参考としてログに出す
-（公式 train の物体を個数で3等分した区分．選ぶときの点数には使わない）．
+（公式 train の物体を個数で3等分した区分．balanced の点数には使わない）．
 
 【変更】サイズ区分を「縮小後の大きさの3等分」から「元画像の COCO 区分」に変えた．
 
-少ないクラス・サイズを学習用が使い切ると選択用で 0 個になるので，学習用が使えるのは
+balanced では，少ないクラス・サイズを学習用が使い切ると選択用で 0 個になるので，学習用が使えるのは
 クラス・サイズごとに公式 train の物体の TRAIN_MAX_SHARE まで とする．
 
 置き場所: projects/Edge_poisson_asap/cgp/balanced_sampling.py
@@ -39,7 +53,7 @@ import numpy as np
 
 SIZE_NAMES = ("small", "medium", "large")   # サイズ区分の名前（元画像での COCO の区分）
 SIZE_EDGES = (32.0, 96.0)                   # 区分の境界．元画像での √(幅×高さ) (px)
-RESIZED_NAMES = ("小", "中", "大")          # 縮小後の大きさの区分（参考表示だけに使う）
+RESIZED_NAMES = ("小", "中", "大")          # 縮小後の大きさの区分（balanced では参考表示だけに使う）
 TRAIN_MAX_SHARE = 0.5                       # 学習用が使ってよい物体の割合の上限（クラス・サイズごと）
 SCENE_WEIGHT = 0.5                # 撮影場所の重なりの重み（クラス・サイズの偏りを優先するため 1 より小さくする）
 MISSING_WEIGHT = 1.0              # 0個の区分1つあたりの重み（0個を無くすことを最優先にする）
@@ -87,6 +101,96 @@ def imbalance(counts: np.ndarray) -> np.ndarray:
         return np.zeros(counts.shape[:-1])
     ratio = counts / counts.sum(axis=-1, keepdims=True)
     return ((ratio - 1.0 / k) ** 2).sum(axis=-1) / (1.0 - 1.0 / k)
+
+
+def count_resized(items: Sequence[ImageItem], edges: Sequence[float]) -> np.ndarray:
+    """画像ごとの物体の個数を，縮小後の大きさの区分ごとに数えて (画像数, 区分数) の配列にする．"""
+    return np.array([
+        np.bincount(np.searchsorted(edges, it.resized_sizes, side="right"), minlength=len(RESIZED_NAMES))
+        for it in items
+    ], dtype=np.float64)
+
+
+def share_gap(counts: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """
+    区分ごとの個数（最後の軸が区分）の割合と，目標の割合 target とのずれを求める．
+    差の絶対値の合計の半分（全変動距離）．0 = 完全に一致，1 = まったく重ならない．
+    例えば 0.1 なら，全体の 10% を別の区分に入れ替えれば目標と一致する．
+    """
+    ratio = counts / counts.sum(axis=-1, keepdims=True)
+    return 0.5 * np.abs(ratio - target).sum(axis=-1)
+
+
+def _pick_proportional(
+    n_pick: int,
+    order: Sequence[int],
+    used: Set[int],
+    matrices: Sequence[np.ndarray],
+    n_objects: np.ndarray,
+) -> List[int]:
+    """
+    学習用または選択用の1つ分を，全体の割合とのずれが最も小さくなる画像から順に n_pick 枚選ぶ．
+    matrices : 割合を合わせたいもの（クラス・サイズなど）ごとの，(画像数, 区分数) の個数の配列
+    n_objects: 画像ごとの物体数
+    """
+    targets = [m.sum(axis=0) / m.sum() for m in matrices]   # 公式 train 全体の割合（目標）
+    sums = [np.zeros(m.shape[1]) for m in matrices]          # 選んだ画像の個数の合計
+    mean_objects = float(n_objects.mean())                   # 全体の，1枚あたりの物体数の平均
+    picked: List[int] = []
+    for _ in range(n_pick):
+        # まだ使っていない画像だけを候補にする（学習用と選択用の重なりもここで防ぐ）
+        cand = np.array([i for i in order if i not in used], dtype=np.int64)
+        if cand.size == 0:
+            break
+        # 1枚あたりの物体数のずれ（この画像を足した後の平均と，全体の平均を比べる）
+        per_image = (n_objects[picked].sum() + n_objects[cand]) / (len(picked) + 1)
+        score = np.abs(per_image / mean_objects - 1.0)
+        # クラス・サイズなどの割合のずれを足す
+        for m, target, total in zip(matrices, targets, sums):
+            score = score + share_gap(total + m[cand], target)
+        # 同点なら order（シードで並べ替えた順）で先の画像になる
+        best = int(cand[int(np.argmin(score))])
+        picked.append(best)
+        used.add(best)
+        for m, total in zip(matrices, sums):
+            total += m[best]
+    return picked
+
+
+def _check_items(items: Sequence[ImageItem]) -> None:
+    """物体が無い画像や，クラスと大きさの個数が合わない画像があれば止める．"""
+    if any(
+        len(it.labels) == 0 or not len(it.labels) == len(it.sizes) == len(it.resized_sizes)
+        for it in items
+    ):
+        raise ValueError("物体が無い画像，またはクラスと大きさの個数が違う画像があります．")
+
+
+def select_proportional(
+    items: Sequence[ImageItem], num_train: int, num_val: int, rng: random.Random
+) -> Tuple[List[int], List[int], List[str]]:
+    """
+    公式 train 全体の割合に合わせて，学習用と選択用の画像を重ならないように選ぶ．
+    学習用を先に選び終えるので，num_val だけを変えても学習用の画像は変わらない．
+    Returns: (学習用の番号, 選択用の番号, クラス名の一覧)
+    """
+    _check_items(items)
+    class_names = sorted({label for it in items for label in it.labels})
+    class_cnt, size_cnt = count_matrices(items, class_names)
+    resized_cnt = count_resized(items, compute_resized_edges(items))
+    # 撮影場所は画像の枚数で割合を合わせるので，画像ごとに該当する場所だけ 1 にする
+    scene_names = sorted({it.scene for it in items})
+    scene_cnt = np.zeros((len(items), len(scene_names)))
+    scene_cnt[np.arange(len(items)), [scene_names.index(it.scene) for it in items]] = 1.0
+
+    matrices = [class_cnt, size_cnt, resized_cnt, scene_cnt]
+    n_objects = class_cnt.sum(axis=1)
+    order = list(range(len(items)))
+    rng.shuffle(order)
+    used: Set[int] = set()
+    train_idx = _pick_proportional(num_train, order, used, matrices, n_objects)
+    val_idx = _pick_proportional(num_val, order, used, matrices, n_objects)
+    return train_idx, val_idx, class_names
 
 
 def _pick_one_split(
@@ -154,15 +258,11 @@ def select_balanced(
     items: Sequence[ImageItem], num_train: int, num_val: int, rng: random.Random
 ) -> Tuple[List[int], List[int], List[str]]:
     """
-    学習用と選択用の画像を，重ならないように選ぶ．
+    均等に近くなるように，学習用と選択用の画像を重ならないように選ぶ．
     学習用を先に選び終えるので，num_val だけを変えても学習用の画像は変わらない．
     Returns: (学習用の番号, 選択用の番号, クラス名の一覧)
     """
-    if any(
-        len(it.labels) == 0 or not len(it.labels) == len(it.sizes) == len(it.resized_sizes)
-        for it in items
-    ):
-        raise ValueError("物体が無い画像，またはクラスと大きさの個数が違う画像があります．")
+    _check_items(items)
     class_names = sorted({label for it in items for label in it.labels})
     class_cnt, size_cnt = count_matrices(items, class_names)
     scenes = [it.scene for it in items]
@@ -185,10 +285,7 @@ def summarize(
     """選んだ画像の内訳（枚数・場所の数・クラス別とサイズ別の個数）をまとめる（ログと meta.json 用）．"""
     class_cnt, size_cnt = count_matrices(items, class_names)
     # 縮小後の大きさの区分ごとの個数（参考）
-    resized = np.array([v for it in items for v in it.resized_sizes], dtype=np.float64)
-    resized_cnt = np.bincount(
-        np.searchsorted(resized_edges, resized, side="right"), minlength=len(RESIZED_NAMES)
-    )
+    resized_cnt = count_resized(items, resized_edges).sum(axis=0)
     return {
         "images": len(items),
         "scenes": len({it.scene for it in items}),
@@ -239,15 +336,17 @@ if __name__ == "__main__":
             resized_sizes=tuple(float(v * scale) for v in orig),
             scene=f"video{i // 100}",
         ))
-    tr, va, cls = select_balanced(demo, 30, 50, random.Random(42))
-    tr2, _, _ = select_balanced(demo, 30, 15, random.Random(42))
     edges = compute_resized_edges(demo)
-    print(f"縮小後の大きさの区分の境界（参考）: {edges[0]:.1f}px, {edges[1]:.1f}px")
-    total = summarize(demo, cls, edges)
+    print(f"縮小後の大きさの区分の境界: {edges[0]:.1f}px, {edges[1]:.1f}px")
+    total = summarize(demo, sorted(names), edges)
     print(format_summary("全体", total))
-    for title, idx in (("学習用", tr), ("選択用", va)):
-        part = summarize([demo[i] for i in idx], cls, edges)
-        print(format_summary(title, part))
-        print(f"      0個の区分: {find_missing(total, part)}（期待 []）")
-    print(f"学習用と選択用の重なり: {len(set(tr) & set(va))}枚（期待 0）")
-    print(f"選択用の枚数を変えても学習用は同じ: {tr == tr2}（期待 True）")
+    for mode, select in (("proportional", select_proportional), ("balanced", select_balanced)):
+        print(f"=== {mode} ===")
+        tr, va, cls = select(demo, 30, 50, random.Random(42))
+        tr2, _, _ = select(demo, 30, 15, random.Random(42))
+        for title, idx in (("学習用", tr), ("選択用", va)):
+            part = summarize([demo[i] for i in idx], cls, edges)
+            print(format_summary(title, part))
+            print(f"      0個の区分: {find_missing(total, part)}（期待 []）")
+        print(f"学習用と選択用の重なり: {len(set(tr) & set(va))}枚（期待 0）")
+        print(f"選択用の枚数を変えても学習用は同じ: {tr == tr2}（期待 True）")
