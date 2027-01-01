@@ -1,37 +1,48 @@
 #!/usr/bin/env bash
 # ===========================================================================
-# HERIDAL：学習済みの全条件を、IoU 0.0025 と 0.5 の AP で評価する（元座標・変形後座標）
+# 学習済みの条件を、IoU 0.0025 と 0.5 の AP で評価する（元座標・変形後座標。HERIDAL・SeaDronesSee 共用）
 #
-# 学習も推論もしない。run_heridal_seeds.sh（test 付き）が保存した検出結果を読み、
-# tools/eval_iou_thr.py を条件とシードの数だけ呼んで、最後に表にまとめる。
+# 学習も推論もしない。run_seeds.sh（最後の引数が eval）が保存した検出結果を読み、
+# tools/eval_iou_thr.py を条件とシードの数だけ呼んで、最後に表にまとめる（summarize_iou.py）。
 #
-# 使い方（workspace で）:
-#   bash projects/Edge_poisson_asap/tools/scripts/run_heridal_iou.sh                       # 下の8条件・シード1〜3
-#   bash .../run_heridal_iou.sh b16e50 "uniform poisson_asap_2-05_map1" "1 2 3"            # 設定・条件・シードを選ぶ
+# 使い方（workspace で。引数は run_seeds.sh と同じ）:
+#   bash projects/Edge_poisson_asap/tools/scripts/run_iou.sh \
+#       <データセット> <設定> "<条件 ...>" "<シード ...>"
+#   例) bash .../run_iou.sh sds base "uniform poisson_asap_2-05_cgp_isl2_s42" "1 2 3"
 #
-# 読む検出結果（<評価先> = work_dirs/yolox_tiny_heridal/eval_<条件>_<設定>_trainseed<シード>）:
+# 読む検出結果（<評価先> = work_dirs/<config の頭>/eval_<条件>_<設定>_trainseed<シード>。base は設定の名前なし）:
 #   一様縮小   : <評価先>/results.bbox.json
 #   非一様縮小 : <評価先>/deformed_eval/pred_deformed.json（変形後座標）と pred_orig.json（元座標）
 # 出力:
 #   1回ごとのログ : <評価先>/iou_eval/eval_iou_thr.log
-#   まとめ        : work_dirs/yolox_tiny_heridal/seeds_summary/summary_iou_<設定>.log
+#   まとめ        : work_dirs/<config の頭>/seeds_summary/summary_iou_<設定>.log
+#                   （引数で選んだ条件だけを載せる。実行するたびに上書きする）
 # ===========================================================================
 set -euo pipefail
 
-SETTING=${1:-b16e50}
-DEFAULT_CONDS="uniform poisson_asap_2-05_map1
-poisson_asap_2-05_cgp_s42 poisson_asap_2-05_cgp_s43 poisson_asap_2-05_cgp_s44
-poisson_asap_2-05_cgp_isl2_s42 poisson_asap_2-05_cgp_isl2_s43 poisson_asap_2-05_cgp_isl2_s44"
-CONDS=(${2:-$DEFAULT_CONDS})      # 空白と改行で区切って配列にする
-SEEDS=(${3:-1 2 3})
+if [[ $# -ne 4 ]]; then
+  echo '使い方: bash run_iou.sh <heridal|sds> <base|b16e50など> "<条件 ...>" "<シード ...>"' >&2
+  exit 1
+fi
+DATASET=$1
+SETTING=$2
+read -r -a CONDS <<< "$3"
+read -r -a SEEDS <<< "$4"
+
+# ---- データセットごとに違うもの（run_seeds.sh と同じ）-----------------------------
+case $DATASET in
+  heridal) CONFIG_HEAD=yolox_tiny_heridal; DATA_HEAD=HERIDAL;      EVAL_SPLIT=test ;;
+  sds)     CONFIG_HEAD=yolox_tiny_sds;     DATA_HEAD=SeaDronesSee; EVAL_SPLIT=val ;;
+  *) echo "エラー: データセットは heridal か sds にしてください: $DATASET" >&2; exit 1 ;;
+esac
 
 IOU_THRS=(0.0025 0.5)             # 0.5 は、学習時の評価（mAP_50）と一致するかの確認にも使う
 PROJ=projects/Edge_poisson_asap
-ROOT=work_dirs/yolox_tiny_heridal
-GT=data_ann/HERIDAL/my_test.json  # 元画像の座標の正解
+ROOT=work_dirs/$CONFIG_HEAD
+GT=data_ann/$DATA_HEAD/my_${EVAL_SPLIT}.json   # 元画像の座標の正解
 SUMMARY=$ROOT/seeds_summary/summary_iou_${SETTING}.log
 
-# 設定の名前を、保存先の名前に付ける印にする（base だけ印なし。run_heridal_seeds.sh と同じ）
+# 設定の名前を、保存先の名前に付ける印にする（base だけ印なし。run_seeds.sh と同じ）
 if [[ $SETTING == base ]]; then TAG=""; else TAG="_$SETTING"; fi
 eval_dir_of() { echo "$ROOT/eval_$1${TAG}_trainseed$2"; }   # 引数: 条件 シード
 
@@ -62,7 +73,7 @@ eval_one() {   # 引数: 条件 シード
     python "$PROJ/tools/eval_iou_thr.py" --gt "$GT" --pred "$d/results.bbox.json" \
       --iou-thrs "${IOU_THRS[@]}" > "$d/iou_eval/eval_iou_thr.log" 2>&1
   else
-    python "$PROJ/tools/eval_iou_thr.py" --warp-dir "data_ann/HERIDAL_$1/test" --gt-orig "$GT" \
+    python "$PROJ/tools/eval_iou_thr.py" --warp-dir "data_ann/${DATA_HEAD}_$1/$EVAL_SPLIT" --gt-orig "$GT" \
       --pred-deformed "$d/deformed_eval/pred_deformed.json" \
       --pred-orig "$d/deformed_eval/pred_orig.json" \
       --coord-space both --iou-thrs "${IOU_THRS[@]}" > "$d/iou_eval/eval_iou_thr.log" 2>&1
@@ -74,6 +85,7 @@ for c in "${CONDS[@]}"; do
 done
 
 mkdir -p "$(dirname "$SUMMARY")"
-python "$PROJ/tools/scripts/summarize_heridal_iou.py" --root "$ROOT" --tag "$TAG" --gt "$GT" \
+python "$PROJ/tools/scripts/summarize_iou.py" --root "$ROOT" --tag "$TAG" --gt "$GT" \
+  --data-head "$DATA_HEAD" --split "$EVAL_SPLIT" \
   --conds "${CONDS[@]}" --seeds "${SEEDS[@]}" 2>&1 | tee "$SUMMARY"
 echo "まとめ: $SUMMARY"

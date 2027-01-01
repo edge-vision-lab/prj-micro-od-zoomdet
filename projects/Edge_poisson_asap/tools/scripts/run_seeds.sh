@@ -1,19 +1,15 @@
 #!/usr/bin/env bash
 # ===========================================================================
-# HERIDAL：条件（一様縮小・2-05・3-05 など）× 学習シード で、検出器の学習と評価をまとめて行う
+# 条件（一様縮小・2-05 など）× 学習シード で、検出器の学習と評価をまとめて行う（HERIDAL・SeaDronesSee 共用）
 #
-# 変更（2027/01）:
-#   - 学習の設定に「b<バッチ>e<エポック>」を追加した（例: b16e50、b16e100、b16e100_clip）
-#       config は変えず、ここからバッチ・エポック数・学習率の下げ方を上書きする
-#   - 4番目の引数で、test の評価をするかどうかを選べる（val なら学習だけで、test は見ない）
-#   - まとめの表を作る部分を summarize_heridal_seeds.py に分けた
-#   - base と clip の学習の条件と保存先は、今までと同じ
+# 流れ: 学習 → 元座標の評価 → 変形後座標の評価 → まとめの表（summarize_seeds.py）
+# データセットごとに違うもの（名前、最終評価に使う分割）は、下の case で決める
 #
 # 使い方（workspace で）:
-#   bash projects/Edge_poisson_asap/tools/scripts/run_heridal_seeds.sh \
-#       <設定> "<条件 ...>" "<シード ...>" [test|val]
-#   例) bash .../run_heridal_seeds.sh b16e50 "poisson_asap_2-05_cgp_s44" "1 2" val
-#       bash .../run_heridal_seeds.sh clip "uniform poisson_asap_2-05_cgp1" "1 2 3"
+#   bash projects/Edge_poisson_asap/tools/scripts/run_seeds.sh \
+#       <データセット> <設定> "<条件 ...>" "<シード ...>" [eval|train]
+#   例) bash .../run_seeds.sh sds base "uniform poisson_asap_2-05_cgp_isl2_s42" "1 2 3"
+#       bash .../run_seeds.sh heridal b16e50 "uniform poisson_asap_2-05_map1" "1 2 3"
 #
 # 設定:
 #   base         : config のまま（バッチ8・50エポック）
@@ -21,39 +17,49 @@
 #   b16e50       : バッチ16・50エポック（数字は変えられる）
 #   b16e50_clip  : 上に勾配クリッピングを足す
 #
-# 条件の名前: config の yolox_tiny_heridal_<条件>.py と、変形データの data_ann/HERIDAL_<条件> に対応する
-# 再実行    : 終わった学習・評価は飛ばす（val で学習した後に test を付けて実行すると、test の評価だけ行う）
+# 条件の名前: config の <config の頭>_<条件>.py と、変形データの data_ann/<データの頭>_<条件> に対応する
+# 再実行    : 終わった学習・評価は飛ばす
 # ===========================================================================
 set -euo pipefail
 
-if [[ $# -lt 3 || $# -gt 4 ]]; then
-  echo '使い方: bash run_heridal_seeds.sh <base|clip|b16e50など> "<条件 ...>" "<シード ...>" [test|val]' >&2
+if [[ $# -lt 4 || $# -gt 5 ]]; then
+  echo '使い方: bash run_seeds.sh <heridal|sds> <base|clip|b16e50など> "<条件 ...>" "<シード ...>" [eval|train]' >&2
   exit 1
 fi
-SETTING=$1
-read -r -a CONDS <<< "$2"
-read -r -a SEEDS <<< "$3"
-EVAL_ON=${4:-test}       # 変更: 省略時は今までどおり test の評価まで行う
-if [[ $EVAL_ON != test && $EVAL_ON != val ]]; then
-  echo "エラー: 4番目の引数は test か val にしてください: $EVAL_ON" >&2
+DATASET=$1
+SETTING=$2
+read -r -a CONDS <<< "$3"
+read -r -a SEEDS <<< "$4"
+MODE=${5:-eval}
+if [[ $MODE != eval && $MODE != train ]]; then
+  echo "エラー: 5番目の引数は eval か train にしてください: $MODE" >&2
   exit 1
 fi
+
+# ---- データセットごとに違うもの ------------------------------------------------
+case $DATASET in
+  heridal) CONFIG_HEAD=yolox_tiny_heridal; DATA_HEAD=HERIDAL
+           EVAL_SPLIT=test ;;            # 最終評価は test。学習中の確認は val
+  sds)     CONFIG_HEAD=yolox_tiny_sds;     DATA_HEAD=SeaDronesSee
+           EVAL_SPLIT=val ;;             # test の正解が非公開なので、val で最終評価する
+  *) echo "エラー: データセットは heridal か sds にしてください: $DATASET" >&2; exit 1 ;;
+esac
 
 # ---- 設定 -----------------------------------------------------------------
 SCORE_THR=0.01           # 評価に使う検出のスコアの下限（今までと同じ）
 CLIP_NORM=35             # clip のときの勾配の大きさの上限（mmdet の他の config でよく使われる値）
 
 PROJ=projects/Edge_poisson_asap
-ROOT=work_dirs/yolox_tiny_heridal
+ROOT=work_dirs/$CONFIG_HEAD
 SUMMARY_DIR=$ROOT/seeds_summary
 SUMMARY=$SUMMARY_DIR/summary_${SETTING}.log
-SUMMARIZER=$PROJ/tools/scripts/summarize_heridal_seeds.py   # 変更: まとめの表を作るコード
+SUMMARIZER=$PROJ/tools/scripts/summarize_seeds.py   # まとめの表を作るコード
 
 BATCH=8                  # config の値（b<バッチ>e<エポック> のときだけ下で変わる）
 EPOCH=50                 # 学習するエポック数。評価もこのエポックで行う（val や test の値では選ばない）
 TRAIN_OPTS=()            # 学習の設定ごとに足す引数（config の上書き）
 
-# 変更: バッチとエポック数に合わせて config を上書きする引数を作る
+# バッチとエポック数に合わせて config を上書きする引数を作る
 set_schedule_opts() {
   WARMUP=$(( EPOCH * 3 / 50 ))        # ウォームアップの割合を config（50エポック中3）とそろえる
   if (( WARMUP < 1 )); then WARMUP=1; fi
@@ -72,7 +78,7 @@ set_schedule_opts() {
   )
 }
 
-# 変更: 設定の名前を読み取る。TAG は保存先の名前に付ける印（base は印なし、clip は _clip）
+# 設定の名前を読み取る。TAG は保存先の名前に付ける印（base は印なし、clip は _clip）
 if [[ $SETTING == base ]]; then
   TAG=""
 elif [[ $SETTING == clip ]]; then
@@ -95,8 +101,8 @@ if [[ $TAG == *_clip ]]; then
 fi
 
 # 名前の決め方を1か所にまとめる（引数: 条件 [シード]）
-config_of()    { echo "$PROJ/configs/yolox_tiny_heridal_$1.py"; }
-data_of()      { echo "data_ann/HERIDAL_$1"; }
+config_of()    { echo "$PROJ/configs/${CONFIG_HEAD}_$1.py"; }
+data_of()      { echo "data_ann/${DATA_HEAD}_$1"; }
 train_dir_of() { echo "$ROOT/$1${TAG}_trainseed$2"; }
 eval_dir_of()  { echo "$ROOT/eval_$1${TAG}_trainseed$2"; }
 
@@ -109,12 +115,12 @@ fi
 for c in "${CONDS[@]}"; do
   [[ -f $(config_of "$c") ]] || { echo "エラー: config がありません: $(config_of "$c")" >&2; exit 1; }
   [[ $c == uniform ]] && continue      # 一様縮小は変形データを使わない
-  for s in train val test; do
+  for s in $(printf '%s\n' train val "$EVAL_SPLIT" | sort -u); do
     [[ -f $(data_of "$c")/$s/annotations.json ]] || {
       echo "エラー: 変形データがありません: $(data_of "$c")/$s/annotations.json" >&2; exit 1; }
   done
-  # 変更: 検出結果を元座標に戻すための逆写像があるか（ないと、学習の途中の val で止まる）
-  for s in val test; do
+  # 検出結果を元座標に戻すための逆写像があるか（ないと、学習の途中の val で止まる）
+  for s in $(printf '%s\n' val "$EVAL_SPLIT" | sort -u); do
     [[ -d $(data_of "$c")/$s/meshes ]] || {
       echo "エラー: 逆写像がありません: $(data_of "$c")/$s/meshes" >&2; exit 1; }
   done
@@ -147,7 +153,7 @@ train_one() {   # 引数: 条件 シード
     2>&1 | tee -a "$dir/train.log"
 }
 
-# ---- 元座標の評価（test）-----------------------------------------------------
+# ---- 元座標の評価（最終評価の分割）-----------------------------------------------------
 eval_orig() {   # 引数: 条件 シード
   local out; out=$(eval_dir_of "$1" "$2")
   local log=$out/eval.log
@@ -165,7 +171,7 @@ eval_orig() {   # 引数: 条件 シード
     2>&1 | tee "$log"
 }
 
-# ---- 変形後座標の評価（test）---------------------------------------------------
+# ---- 変形後座標の評価（最終評価の分割）---------------------------------------------------
 eval_deformed() {   # 引数: 条件 シード
   if [[ $1 == uniform ]]; then return; fi   # 一様縮小は元座標と同じ値になるので不要
   local out; out=$(eval_dir_of "$1" "$2")/deformed_eval
@@ -176,7 +182,7 @@ eval_deformed() {   # 引数: 条件 シード
   fi
   mkdir -p "$out"
   python "$PROJ/tools/eval_deformed_orig_sizes.py" \
-    --warp-dir "$(data_of "$1")/test" \
+    --warp-dir "$(data_of "$1")/$EVAL_SPLIT" \
     --config "$(config_of "$1")" \
     --checkpoint "$(train_dir_of "$1" "$2")/epoch_${EPOCH}.pth" \
     --score-thr "$SCORE_THR" \
@@ -187,7 +193,7 @@ eval_deformed() {   # 引数: 条件 シード
 # ---- まとめ ----------------------------------------------------------------
 # 今回の引数だけでなく、同じ設定で終わっている条件・シードをすべて表にする
 write_summary() {
-  python "$SUMMARIZER" --root "$ROOT" --tag "$TAG" --setting "$SETTING" --epoch "$EPOCH"
+  python "$SUMMARIZER" --root "$ROOT" --tag "$TAG" --setting "$SETTING" --epoch "$EPOCH" --eval-split "$EVAL_SPLIT"
 }
 
 # ---- 本体 ------------------------------------------------------------------
@@ -195,7 +201,7 @@ write_summary() {
 for s in "${SEEDS[@]}"; do
   for c in "${CONDS[@]}"; do
     train_one "$c" "$s"
-    if [[ $EVAL_ON == test ]]; then   # 変更: val のときは test を評価しない
+    if [[ $MODE == eval ]]; then      # train のときは学習だけで、最終評価はしない
       eval_orig "$c" "$s"
       eval_deformed "$c" "$s"
     fi

@@ -1,11 +1,12 @@
 """
-run_heridal_iou.sh の結果をまとめる（ふつうは .sh から呼ばれる）
+run_iou.sh の結果をまとめる（ふつうは .sh から呼ばれる）
 
 出す表:
   1. IoU 0.0025 と 0.5 の AP（eval_iou_thr.py のログから読む）
   2. 見つけた物体の数と誤検出の数（保存済みの検出結果から、ここで数える）
   3. 条件どうしの比較（CGP は、CGPシードごとに学習シードを平均し、その3つの値の平均と標準偏差を出す）
 
+見つけた数は全クラスの合計で、クラスが違う検出は「見つけた」に入れない。
 AP はスコアの順位と誤検出も含めた値なので、「何個見つけたか」そのものは 2 で見る。
 """
 import argparse
@@ -76,8 +77,8 @@ def check_ap50(eval_dir, ap):
             for s, v in found.items() if abs(ap[f"{s}AP@0.5"] - v) > 0.0011]
 
 
-def one_run(root, tag, gt, cond, seed, score_thr):
-    """1回の学習の値を {列名: 値} にする"""
+def one_run(root, tag, gt, warp_gt, cond, seed, score_thr):
+    """1回の学習の値を {列名: 値} にする（warp_gt は変形後の座標の正解。一様縮小では使わない）"""
     d = root / f"eval_{cond}{tag}_trainseed{seed}"
     row = read_ap(d / "iou_eval/eval_iou_thr.log")
     warnings = check_ap50(d, row)
@@ -85,7 +86,7 @@ def one_run(root, tag, gt, cond, seed, score_thr):
         targets = {"元": (gt, d / "results.bbox.json")}
     else:
         targets = {"元": (gt, d / "deformed_eval/pred_orig.json"),
-                   "変形": (f"data_ann/HERIDAL_{cond}/test/annotations.json", d / "deformed_eval/pred_deformed.json")}
+                   "変形": (warp_gt, d / "deformed_eval/pred_deformed.json")}
     for space, (g, p) in targets.items():
         for t, (found, false) in count_found(g, p, score_thr).items():
             row[f"{space}発見@{t:g}"], row[f"{space}誤検出@{t:g}"] = found, false
@@ -149,6 +150,8 @@ def main():
     ap.add_argument("--root", type=Path, required=True)
     ap.add_argument("--tag", default="", help="設定の印（_b16e50 など）")
     ap.add_argument("--gt", required=True, help="元画像の座標の正解")
+    ap.add_argument("--data-head", required=True, help="変形データの名前の頭（HERIDAL、SeaDronesSee）")
+    ap.add_argument("--split", required=True, help="評価に使った分割（test か val）")
     ap.add_argument("--conds", nargs="+", required=True)
     ap.add_argument("--seeds", nargs="+", required=True)
     ap.add_argument("--score-thr", type=float, default=0.3, help="見つけた数を数えるときのスコアの下限")
@@ -157,12 +160,13 @@ def main():
     runs, warnings = {}, []
     for cond in args.conds:
         runs[cond] = {}
+        warp_gt = f"data_ann/{args.data_head}_{cond}/{args.split}/annotations.json"
         for seed in args.seeds:
-            runs[cond][seed], w = one_run(args.root, args.tag, args.gt, cond, seed, args.score_thr)
+            runs[cond][seed], w = one_run(args.root, args.tag, args.gt, warp_gt, cond, seed, args.score_thr)
             warnings += w
 
     total = len(json.loads(Path(args.gt).read_text())["annotations"])
-    print(f"設定: {args.tag.lstrip('_') or 'base'} / test の物体: {total} 個")
+    print(f"設定: {args.tag.lstrip('_') or 'base'} / {args.split} の物体: {total} 個")
     print("元 = 元画像の座標、変形 = 変形後の座標。一様縮小は、どちらの座標でも同じ値になるので「元」だけ")
     print(f"発見 = スコア {args.score_thr:g} 以上の検出で見つけた物体の数、誤検出 = 正解と組めなかった検出の数")
     print("確認（IoU 0.5 の AP と前の評価の mAP_50）: " + ("すべて一致" if not warnings else "警告: 一致しません"))
