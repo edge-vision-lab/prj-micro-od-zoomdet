@@ -6,6 +6,12 @@
   projects/Edge_poisson_asap/cgp/ パッケージに置くため，同じパッケージ内の filters を
   相対 import（from .filters import ...）に変更した．処理の中身は変更なし．
   動作確認は projects/Edge_poisson_asap/ で `python -m cgp.cgp` として実行する．
+
+【変更（突然変異で変える数を選べるようにした）】
+  mutate に n_active（変える「使われている設定」の数）を追加した．既定は1で，以前と同じ動作．
+  2 にすると，使われている設定が2か所変わるまで変異を続ける（Cui ら 2022 の Multi-n を参考にした．
+  論文は部品の数で数えるが，ここでは設定の数で数える）．
+  理由: 行き詰まった遺伝子では，1か所の変更で良くなる子がほとんど無かったため．
 """
 
 from dataclasses import dataclass
@@ -489,11 +495,13 @@ class PyramidCGPGenome:
         rng: random.Random,
         single_active: bool = True,
         mutation_rate: float = 0.08,
+        n_active: int = 1,   # 変更: 変える「使われている設定」の数
     ) -> "PyramidCGPGenome":
         """
         子個体を生成して突然変異を適用する．
           - single_active=True: GoldmanのSingle Active Mutation
-            (活性遺伝子が1つ変わるまでランダムな遺伝子座を変異．中立的変異も同時に起きる)
+            (活性遺伝子が n_active 個変わるまでランダムな遺伝子座を変異．中立的変異も同時に起きる)
+            活性かどうかは，変異前の構造で判定する
           - single_active=False: 各遺伝子座を確率 mutation_rate で変異
         """
         child = self.copy()
@@ -505,14 +513,20 @@ class PyramidCGPGenome:
         loci = child._build_locus_list()
 
         if single_active:
-            for _ in range(1000):
+            # 変更: n_active か所変わるまで続ける．同じ場所を2回数えないよう，変えた場所は選び直す
+            changed_active: Set[Tuple[str, int, str]] = set()
+            for _ in range(1000 * n_active):
                 locus = rng.choice(loci)
+                if locus in changed_active:
+                    continue
                 is_active = child._is_locus_active(
                     locus, active_f_set, used_l_set, active_b_set
                 )
                 changed = child._mutate_single_locus(locus, rng)
                 if changed and is_active:
-                    break
+                    changed_active.add(locus)
+                    if len(changed_active) >= n_active:
+                        break
         else:
             for locus in loci:
                 if rng.random() < mutation_rate:

@@ -10,6 +10,12 @@ bg_mask 上での誤検出率 (FPR) から適応度を計算する．
 【変更（パッケージ化）】
   cgp, filters を相対 import（from .cgp / from .filters）に変更した．処理の中身は変更なし．
   動作確認は projects/Edge_poisson_asap/ で `python -m cgp.evaluator` として実行する．
+
+【変更（見落としの減点）】
+  適応度に「見落とした物体の割合」の減点を足せるようにした（miss_weight = β）．
+    Fitness = mean(s(r)) - alpha * FPR - miss_weight * (r < recall_th の物体の割合)
+  既定は 0 で，以前と同じ点数になる．
+  理由: 今までの式では，物体を1つ見落としても白を十分減らせば点数が上がるため．
 """
 
 from dataclasses import dataclass
@@ -47,7 +53,7 @@ class EvalResult:
     mean_box_score: float  # 線形 / ソフトキャップ / ハードキャップ適用後の枠スコア平均
     mean_raw_fill: float   # 加工前の素の白占有率平均
     fpr: float
-    obj_recall: float      # 素の占有率 >= recall_th の物体割合 (参考指標)
+    obj_recall: float      # 素の占有率 >= recall_th の物体割合 (miss_weight > 0 なら見落としの減点にも使う)
     num_objects: int
 
 
@@ -223,7 +229,7 @@ class DatasetEvaluator:
     """
     各BBoxの白占有率スコアと背景FPRから適応度を計算する評価クラス:
       s(r) = cap_weight * min(r / cap_ratio, 1.0) + (1 - cap_weight) * r
-      Fitness = mean_i(s(r_i)) - alpha * FPR
+      Fitness = mean_i(s(r_i)) - alpha * FPR - miss_weight * (r_i < recall_th の物体の割合)
 
     集計モード:
       - balance_datasets=True (デフォルト):
@@ -247,6 +253,7 @@ class DatasetEvaluator:
         recall_th: float = 0.2,
         strict_noise_check: bool = True,
         balance_datasets: bool = True,
+        miss_weight: float = 0.0,   # 変更: 見落としの減点の重み（β）
     ):
         if cap_ratio <= 0.0 or cap_ratio > 1.0:
             raise ValueError("cap_ratio は (0.0, 1.0] の範囲で指定してください．")
@@ -254,6 +261,8 @@ class DatasetEvaluator:
             raise ValueError("cap_weight は [0.0, 1.0] の範囲で指定してください．")
         if alpha < 0.0:
             raise ValueError("alpha は 0 以上で指定してください．")
+        if miss_weight < 0.0:
+            raise ValueError("miss_weight は 0 以上で指定してください．")
 
         self.samples = list(samples)
         self.alpha = float(alpha)
@@ -261,6 +270,7 @@ class DatasetEvaluator:
         self.cap_weight = float(cap_weight)
         self.recall_th = float(recall_th)
         self.balance_datasets = bool(balance_datasets)
+        self.miss_weight = float(miss_weight)
         self.min_safe_alpha = self.compute_min_safe_alpha(
             self.cap_ratio, self.cap_weight
         )
@@ -374,6 +384,9 @@ class DatasetEvaluator:
         obj_recall = total_detected / total_objects if total_objects > 0 else 0.0
         fpr = total_fp / total_bg if total_bg > 0 else 0.0
         fitness = mean_score - self.alpha * fpr
+        # 変更: 見落とした物体（r < recall_th）の割合を減点する．物体が無いときは減点しない
+        if self.miss_weight > 0.0 and total_objects > 0:
+            fitness -= self.miss_weight * (1.0 - obj_recall)
 
         return EvalResult(
             fitness=fitness,

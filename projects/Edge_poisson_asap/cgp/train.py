@@ -17,6 +17,15 @@
   画面に出す内容（print・警告・エラー）を {out-dir}/train.log にも書く（追記）．
   並列評価のワーカー側の表示（画像の読み込み警告など）も同じファイルに書く．
 
+【変更（見落としの減点・島・2か所の変異）】 どれも指定しなければ以前と同じ動作．
+  --miss-weight B : 見落とした物体（r < --recall-th）の割合を B 倍して減点する（evaluator.py）
+  --islands N     : 別々の出発点から N 個の島を進め，--merge-gen 世代で選択用の点数が最も良い
+                    島だけを残す（islands.py）．--lam の子は島の数で等分し，絞った後は全部を1つの親から作る
+  --num-double M  : --lam の子のうち M 個は，使われている設定を2か所変えて作る（残りは1か所）
+  島が2つ以上のとき，train.log の各行の最後に島の番号を書く．history.csv には学習用の点数が最も高い
+  島だけを書き（列は以前と同じ），全部の島の記録は history_islands.csv に書く．
+  best_val_genome.json は，途中でやめた島も含めて，選択用の点数が最も高かったもの．
+
 【注意（Val の意味）】
   prepare_data.py の変更により，SeaDronesSee / HERIDAL の val/ は「公式 train から学習用と
   重ならないよう取った選択用」．ここでの Val 評価・best_val_genome はその選択用での値で，
@@ -50,6 +59,15 @@ from .evaluator import (
     EvalResult,
     load_datasets,
     resolve_split_dirs,
+)
+from .islands import (   # 変更: 島と子の作り方
+    Island,
+    check_island_args,
+    choose_island,
+    create_island,
+    evolve_one_generation,
+    island_rng,
+    leading_island,
 )
 
 
@@ -116,9 +134,12 @@ def make_out_dir_name(args: argparse.Namespace) -> str:
     """
     stamp = time.strftime("%Y%m%d_%H%M%S")   # コンテナの時刻（UTC）
     ds = "+".join(dict.fromkeys(args.datasets)) if args.datasets else "custom"
+    # 変更: 見落としの減点と島は，使ったときだけ付ける
+    miss = f"_b{args.miss_weight:g}" if args.miss_weight > 0 else ""
+    isl = f"_isl{args.islands}" if args.islands > 1 else ""
     return (
         f"{stamp}_{ds}_{args.merge_mode}"
-        f"_a{args.alpha:g}_cw{args.cap_weight:g}_s{args.seed}"
+        f"_a{args.alpha:g}_cw{args.cap_weight:g}{miss}{isl}_s{args.seed}"
     )
 
 
@@ -139,6 +160,7 @@ def _init_worker(
     recall_th: float,
     balance_datasets: bool,
     log_path: Optional[Path] = None,
+    miss_weight: float = 0.0,   # 変更: 見落としの減点の重み
 ) -> None:
     """各ワーカー起動時に1回だけ呼ばれ，データセットをキャッシュする．"""
     global _WORKER_EVAL
@@ -158,6 +180,7 @@ def _init_worker(
         recall_th=recall_th,
         strict_noise_check=False,
         balance_datasets=balance_datasets,
+        miss_weight=miss_weight,
     )
 
 
@@ -240,6 +263,7 @@ def save_genome_json(
     val_res: Optional[EvalResult] = None,
     train_per_dataset: Optional[Dict[str, EvalResult]] = None,
     val_per_dataset: Optional[Dict[str, EvalResult]] = None,
+    island: Optional[int] = None,   # 変更: 島の番号（島が1つのときは書かない）
 ) -> None:
     payload: Dict = {
         "generation": generation,
@@ -248,6 +272,8 @@ def save_genome_json(
         "val_metrics": asdict(val_res) if val_res is not None else None,
         "genome": genome.to_dict(),
     }
+    if island is not None:
+        payload["island"] = island
     if train_per_dataset is not None:
         payload["train_per_dataset"] = {
             k: asdict(v) for k, v in train_per_dataset.items()
@@ -382,9 +408,19 @@ def main() -> None:
 
     # 進化計算 ((1+lambda)-ES)
     parser.add_argument("--generations", type=int, default=2000, help="総世代数")
-    parser.add_argument("--lam", type=int, default=4, help="1世代あたりの子個体数")
+    parser.add_argument("--lam", type=int, default=4, help="1世代あたりの子個体数（島が複数のときは全部の島の合計）")
+    # 変更: 島と2か所の変異
     parser.add_argument(
-        "--init-pop", type=int, default=20, help="第0世代の初期探索個体数"
+        "--num-double", type=int, default=0,
+        help="--lam の子のうち，使われている設定を2か所変えて作る数（残りは1か所）",
+    )
+    parser.add_argument("--islands", type=int, default=1, help="前半に別々に進める島の数")
+    parser.add_argument(
+        "--merge-gen", type=int, default=None,
+        help="島を1つに絞る世代（--islands が2以上のとき．既定は --generations の半分）",
+    )
+    parser.add_argument(
+        "--init-pop", type=int, default=20, help="第0世代の初期探索個体数（島ごと）"
     )
     parser.add_argument(
         "--mutation-mode",
@@ -429,6 +465,10 @@ def main() -> None:
 
     # 評価関数パラメータ
     parser.add_argument("--alpha", type=float, default=1.2, help="FPRペナルティ係数")
+    parser.add_argument(
+        "--miss-weight", type=float, default=0.0,   # 変更
+        help="見落とした物体 (r < --recall-th) の割合にかける減点の重み（β）",
+    )
     parser.add_argument("--cap-ratio", type=float, default=0.5, help="キャップ閾値 T")
     parser.add_argument(
         "--cap-weight",
@@ -472,6 +512,13 @@ def main() -> None:
         raise ValueError("cap_weight は [0.0, 1.0] の範囲で指定してください．")
     if args.alpha < 0.0:
         raise ValueError("alpha は 0 以上で指定してください．")
+    if args.miss_weight < 0.0:
+        raise ValueError("miss_weight は 0 以上で指定してください．")
+    # 変更: 島と子の数の指定を確かめ，島を絞る世代を決める
+    merge_gen = check_island_args(
+        args.lam, args.num_double, args.islands, args.merge_gen,
+        args.generations, args.mutation_mode, args.batch_size,
+    )
 
     min_safe_alpha = DatasetEvaluator.compute_min_safe_alpha(
         args.cap_ratio, args.cap_weight
@@ -550,6 +597,7 @@ def main() -> None:
             recall_th=args.recall_th,
             strict_noise_check=not args.allow_unsafe_alpha,
             balance_datasets=balance_datasets,
+            miss_weight=args.miss_weight,
         )
     else:
         print("[WARN] 利用可能な検証データが見つからないためVal評価をスキップします．")
@@ -580,6 +628,7 @@ def main() -> None:
                         args.recall_th,
                         balance_datasets,
                         log_path,   # 変更: ワーカーも同じログに書く
+                        args.miss_weight,
                     ),
                 )
             )
@@ -606,6 +655,7 @@ def main() -> None:
                 recall_th=args.recall_th,
                 strict_noise_check=not args.allow_unsafe_alpha,
                 balance_datasets=balance_datasets,
+                miss_weight=args.miss_weight,
             )
             num_train_samples = len(train_samples)
             eval_mode = local_train_eval.mode_name
@@ -651,6 +701,7 @@ def main() -> None:
 
         eval_config = {
             "alpha": args.alpha,
+            "miss_weight": args.miss_weight,
             "cap_ratio": args.cap_ratio,
             "cap_weight": args.cap_weight,
             "recall_th": args.recall_th,
@@ -675,6 +726,7 @@ def main() -> None:
         config_to_save["balance_datasets"] = balance_datasets
         config_to_save["aggregation"] = agg_mode
         config_to_save["effective_workers"] = num_workers
+        config_to_save["merge_gen"] = merge_gen   # 変更: 実際に使う値（島が1つなら null）
         config_to_save["eval_mode"] = eval_mode
         config_to_save["num_train_samples"] = num_train_samples
         config_to_save["train_samples_per_dataset"] = {
@@ -711,33 +763,42 @@ def main() -> None:
             f"       train={num_train_samples}枚 [{train_counts_str}], "
             f"val={len(val_eval.samples) if val_eval else 0}枚 [{val_counts_str}]\n"
             f"       mode={eval_mode}, alpha={args.alpha} (min_safe={min_safe_alpha:.2f}), "
-            f"(1+{args.lam})-ES, workers={num_workers}, gens={args.generations}"
+            f"(1+{args.lam})-ES, workers={num_workers}, gens={args.generations}\n"
+            f"       init_pop={args.init_pop}, "
+            f"見落としの減点={args.miss_weight} (r<{args.recall_th})\n"
+            f"       島={args.islands}"
+            + (f" ({merge_gen}世代で1つに絞る)" if merge_gen is not None else "")
+            + f", 子={args.lam}個 (1か所x{args.lam - args.num_double} + 2か所x{args.num_double})"
         )
 
         t0 = time.perf_counter()
 
-        # 2. 第0世代の初期個体生成 (並列評価)
-        init_cands = [
-            PyramidCGPGenome(
+        # 変更: 島の番号は，島が複数のときだけファイルやログに書く
+        multi_island = args.islands > 1
+
+        def new_genome(genome_rng: random.Random) -> PyramidCGPGenome:
+            """ランダムな個体を1つ作る．"""
+            return PyramidCGPGenome(
                 n_front=args.n_front,
                 n_back=args.n_back,
                 num_levels=args.num_levels,
                 merge_mode=args.merge_mode,
-                rng=rng,
+                rng=genome_rng,
             )
-            for _ in range(max(1, args.init_pop))
+
+        def eval_batch(genomes: Sequence[PyramidCGPGenome]) -> List[EvalResult]:
+            """今のバッチ（通常は学習用の全画像）で採点する．"""
+            return eval_train_genomes(genomes, cur_batch)
+
+        # 2. 第0世代の初期個体生成 (並列評価)．変更: 島ごとに出発点を作る
+        islands: List[Island] = [
+            create_island(k, island_rng(args.seed, k, rng), args.init_pop, new_genome, eval_batch)
+            for k in range(args.islands)
         ]
-        init_results = eval_train_genomes(init_cands, cur_batch)
 
-        parent = init_cands[0]
-        parent_res = init_results[0]
-        for cand, res in zip(init_cands[1:], init_results[1:]):
-            if res.fitness > parent_res.fitness:
-                parent = cand
-                parent_res = res
-
-        best_train_fitness = parent_res.fitness
-        best_train_genome = parent.copy()
+        best_train_island = leading_island(islands)
+        best_train_fitness = best_train_island.parent_res.fitness
+        best_train_genome = best_train_island.parent.copy()
         best_val_fitness = -float("inf")
         best_val_genome: Optional[PyramidCGPGenome] = None
 
@@ -762,42 +823,53 @@ def main() -> None:
 
         single_active = args.mutation_mode == "sam"
 
-        with csv_path.open("w", newline="", encoding="utf-8") as csv_f:
+        with ExitStack() as csv_stack:
+            csv_f = csv_stack.enter_context(csv_path.open("w", newline="", encoding="utf-8"))
             writer = csv.DictWriter(csv_f, fieldnames=csv_fields)
             writer.writeheader()
+            # 変更: 島が複数のときは，全部の島の記録を別のファイルに残す
+            isl_f = None
+            if multi_island:
+                isl_f = csv_stack.enter_context(
+                    (args.out_dir / "history_islands.csv").open("w", newline="", encoding="utf-8")
+                )
+                isl_writer = csv.DictWriter(isl_f, fieldnames=["island"] + csv_fields)
+                isl_writer.writeheader()
 
-            def log_and_checkpoint(gen: int, do_val: bool, do_print: bool) -> None:
+            def evaluate_val(isl: Island, gen: int) -> bool:
+                """島の親を選択用の画像で採点し，これまでで最も良ければ保存する．保存したら True．"""
                 nonlocal best_val_fitness, best_val_genome
-                elapsed = time.perf_counter() - t0
-                af, ul, ab = parent.get_active_structure()
+                val_res, val_per_ds = val_eval.evaluate_genome_detailed(isl.parent)
+                isl.val_res = val_res
+                if val_res.fitness <= best_val_fitness:
+                    return False
+                best_val_fitness = val_res.fitness
+                best_val_genome = isl.parent.copy()
+                save_genome_json(
+                    args.out_dir / "best_val_genome.json",
+                    best_val_genome,
+                    gen,
+                    eval_config,
+                    train_res=isl.parent_res,
+                    val_res=val_res,
+                    val_per_dataset=val_per_ds if len(val_per_ds) > 1 else None,
+                    island=isl.index if multi_island else None,
+                )
+                return True
 
-                val_res: Optional[EvalResult] = None
-                val_per_ds: Optional[Dict[str, EvalResult]] = None
-                val_improved = False
-                if do_val and val_eval is not None:
-                    val_res, val_per_ds = val_eval.evaluate_genome_detailed(parent)
-                    if val_res.fitness > best_val_fitness:
-                        best_val_fitness = val_res.fitness
-                        best_val_genome = parent.copy()
-                        val_improved = True
-                        save_genome_json(
-                            args.out_dir / "best_val_genome.json",
-                            best_val_genome,
-                            gen,
-                            eval_config,
-                            train_res=parent_res,
-                            val_res=val_res,
-                            val_per_dataset=val_per_ds if len(val_per_ds) > 1 else None,
-                        )
-
-                row = {
+            def make_history_row(isl: Island, gen: int, elapsed: float, with_val: bool) -> Dict:
+                """history.csv の1行を作る．"""
+                af, ul, ab = isl.parent.get_active_structure()
+                train_res = isl.parent_res
+                val_res = isl.val_res if with_val else None
+                return {
                     "generation": gen,
                     "elapsed_sec": f"{elapsed:.2f}",
-                    "train_fitness": f"{parent_res.fitness:.6f}",
-                    "train_box_score": f"{parent_res.mean_box_score:.6f}",
-                    "train_raw_fill": f"{parent_res.mean_raw_fill:.6f}",
-                    "train_fpr": f"{parent_res.fpr:.6f}",
-                    "train_obj_recall": f"{parent_res.obj_recall:.6f}",
+                    "train_fitness": f"{train_res.fitness:.6f}",
+                    "train_box_score": f"{train_res.mean_box_score:.6f}",
+                    "train_raw_fill": f"{train_res.mean_raw_fill:.6f}",
+                    "train_fpr": f"{train_res.fpr:.6f}",
+                    "train_obj_recall": f"{train_res.obj_recall:.6f}",
                     "val_fitness": f"{val_res.fitness:.6f}" if val_res else "",
                     "val_box_score": f"{val_res.mean_box_score:.6f}" if val_res else "",
                     "val_raw_fill": f"{val_res.mean_raw_fill:.6f}" if val_res else "",
@@ -807,25 +879,46 @@ def main() -> None:
                     "used_levels": len(ul),
                     "active_back": len(ab),
                 }
-                writer.writerow(row)
-                csv_f.flush()
 
-                if do_print or val_improved:
-                    msg = (
-                        f"Gen {gen:5d} ({elapsed:6.1f}s) | "
-                        f"Train fit={parent_res.fitness:+.4f} "
-                        f"(fill={parent_res.mean_raw_fill:.3f}, fpr={parent_res.fpr:.3f}, "
-                        f"rec={parent_res.obj_recall:.3f}) "
-                        f"[F:{len(af)} L:{len(ul)} B:{len(ab)}]"
+            def print_island(isl: Island, row: Dict, elapsed: float, with_val: bool, improved: bool) -> None:
+                """島の今の状態を1行で表示する．"""
+                res = isl.parent_res
+                msg = (
+                    f"Gen {row['generation']:5d} ({elapsed:6.1f}s) | "
+                    f"Train fit={res.fitness:+.4f} "
+                    f"(fill={res.mean_raw_fill:.3f}, fpr={res.fpr:.3f}, "
+                    f"rec={res.obj_recall:.3f}) "
+                    f"[F:{row['active_front']} L:{row['used_levels']} B:{row['active_back']}]"
+                )
+                if with_val:
+                    val_res = isl.val_res
+                    mark = " *BEST_VAL*" if improved else ""
+                    msg += (
+                        f" | Val fit={val_res.fitness:+.4f} "
+                        f"(fill={val_res.mean_raw_fill:.3f}, fpr={val_res.fpr:.3f}, "
+                        f"rec={val_res.obj_recall:.3f}){mark}"
                     )
-                    if val_res is not None:
-                        mark = " *BEST_VAL*" if val_improved else ""
-                        msg += (
-                            f" | Val fit={val_res.fitness:+.4f} "
-                            f"(fill={val_res.mean_raw_fill:.3f}, fpr={val_res.fpr:.3f}, "
-                            f"rec={val_res.obj_recall:.3f}){mark}"
-                        )
-                    print(msg)
+                if multi_island:
+                    msg += f" | 島{isl.index}"
+                print(msg)
+
+            def log_and_checkpoint(gen: int, do_val: bool, do_print: bool) -> None:
+                """全部の島について，選択用の採点・CSVへの記録・画面への表示を行う．"""
+                elapsed = time.perf_counter() - t0
+                with_val = do_val and val_eval is not None
+                lead = leading_island(islands)
+                for isl in islands:
+                    improved = evaluate_val(isl, gen) if with_val else False
+                    row = make_history_row(isl, gen, elapsed, with_val)
+                    if isl is lead:
+                        writer.writerow(row)
+                    if isl_f is not None:
+                        isl_writer.writerow({"island": isl.index, **row})
+                    if do_print or improved:
+                        print_island(isl, row, elapsed, with_val, improved)
+                csv_f.flush()
+                if isl_f is not None:
+                    isl_f.flush()
 
             # 第0世代を記録
             save_genome_json(
@@ -833,58 +926,57 @@ def main() -> None:
                 best_train_genome,
                 0,
                 eval_config,
-                train_res=parent_res,
+                train_res=best_train_island.parent_res,
+                island=best_train_island.index if multi_island else None,
             )
             log_and_checkpoint(gen=0, do_val=True, do_print=True)
 
             # 3. 進化ループ
             for gen in range(1, args.generations + 1):
                 if use_minibatch and (gen % args.batch_refresh == 0):
+                    # ミニバッチは島が1つのときだけ使える（check_island_args）
                     cur_batch = _sample_stratified_batch(
                         train_ds_indices, args.batch_size, rng
                     )
-                    parent_res = eval_train_genomes([parent], cur_batch)[0]
+                    islands[0].parent_res = eval_batch([islands[0].parent])[0]
 
-                # 決定性を保つため，子個体の生成は親プロセスで順序通りに実施
-                children = [
-                    parent.mutate(
-                        rng,
-                        single_active=single_active,
-                        mutation_rate=args.mutation_rate,
-                    )
-                    for _ in range(args.lam)
-                ]
-                child_results = eval_train_genomes(children, cur_batch)
+                # 変更: 子を作って採点し，同点以上なら親を入れ替える処理を islands.py に移した
+                #   決定性を保つため，子個体の生成は親プロセスで順序通りに実施する
+                updated = evolve_one_generation(
+                    islands, args.lam, args.num_double, single_active, args.mutation_rate, eval_batch
+                )
 
-                best_child = children[0]
-                best_child_res = child_results[0]
-                for child, c_res in zip(children[1:], child_results[1:]):
-                    if c_res.fitness >= best_child_res.fitness:
-                        best_child = child
-                        best_child_res = c_res
-
-                # CGPの中立的進化: 子が親以上 (>=) なら親を更新
+                # 学習用の点数が，全部の島を通して最も高くなったら保存する
                 train_improved = False
-                if best_child_res.fitness >= parent_res.fitness:
-                    if best_child_res.fitness > best_train_fitness and not use_minibatch:
-                        best_train_fitness = best_child_res.fitness
-                        best_train_genome = best_child.copy()
+                for isl in updated:
+                    if isl.parent_res.fitness > best_train_fitness and not use_minibatch:
+                        best_train_fitness = isl.parent_res.fitness
+                        best_train_genome = isl.parent.copy()
                         train_improved = True
                         save_genome_json(
                             args.out_dir / "best_train_genome.json",
                             best_train_genome,
                             gen,
                             eval_config,
-                            train_res=best_child_res,
+                            train_res=isl.parent_res,
+                            island=isl.index if multi_island else None,
                         )
-                    parent = best_child
-                    parent_res = best_child_res
 
                 is_last = gen == args.generations
-                do_val = (gen % args.val_interval == 0) or is_last
-                do_print = (gen % args.log_interval == 0) or train_improved or is_last
+                is_merge = gen == merge_gen   # 変更: 島を絞る世代では必ず選択用の採点をする
+                do_val = (gen % args.val_interval == 0) or is_last or is_merge
+                do_print = (gen % args.log_interval == 0) or train_improved or is_last or is_merge
                 if do_val or do_print:
                     log_and_checkpoint(gen=gen, do_val=do_val, do_print=do_print)
+
+                # 変更: 最も良い島だけを残す．次の世代からは，その親1つから全部の子を作る
+                if is_merge:
+                    kept, reason = choose_island(islands)
+                    islands = [kept]
+                    print(f"[INFO] {gen}世代: 島{kept.index} だけを残します（{reason}で選択）")
+
+        # 最後に残った島の親
+        parent = islands[0].parent
 
         # 4. 最終成果物の保存 (全学習データで最終評価)
         final_train_res, final_train_per_ds = eval_train_detailed(parent, None)
