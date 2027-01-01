@@ -2,33 +2,44 @@
 # ===========================================================================
 # HERIDAL：条件（一様縮小・2-05・3-05 など）× 学習シード で、検出器の学習と評価をまとめて行う
 #
-# run_heridal_reseed.sh を一般化したもの。変更点:
-#   - 条件を引数で選べる（一様縮小も可。一様縮小は変形後座標の評価を飛ばす）
-#   - 学習の設定を base / clip から選べる
-#       base : 今までと同じ設定
-#       clip : base に勾配クリッピングを足す（1回の更新が大きくなりすぎるのを防ぐ）
-#   - まとめに、val の mAP と、学習の損失（最後の値・途中の最大の跳ね上がり）を足した
+# 変更（2027/01）:
+#   - 学習の設定に「b<バッチ>e<エポック>」を追加した（例: b16e50、b16e100、b16e100_clip）
+#       config は変えず、ここからバッチ・エポック数・学習率の下げ方を上書きする
+#   - 4番目の引数で、test の評価をするかどうかを選べる（val なら学習だけで、test は見ない）
+#   - まとめの表を作る部分を summarize_heridal_seeds.py に分けた
+#   - base と clip の学習の条件と保存先は、今までと同じ
 #
 # 使い方（workspace で）:
-#   bash projects/Edge_poisson_asap/tools/scripts/run_heridal_seeds.sh <設定> "<条件 ...>" "<シード ...>"
-#   例) bash .../run_heridal_seeds.sh clip "poisson_asap_2-05_cgp1" "1 3"
-#       bash .../run_heridal_seeds.sh base "uniform poisson_asap_3-05_cgp1" "1 2 3"
+#   bash projects/Edge_poisson_asap/tools/scripts/run_heridal_seeds.sh \
+#       <設定> "<条件 ...>" "<シード ...>" [test|val]
+#   例) bash .../run_heridal_seeds.sh b16e50 "poisson_asap_2-05_cgp_s44" "1 2" val
+#       bash .../run_heridal_seeds.sh clip "uniform poisson_asap_2-05_cgp1" "1 2 3"
+#
+# 設定:
+#   base         : config のまま（バッチ8・50エポック）
+#   clip         : base に勾配クリッピングを足す
+#   b16e50       : バッチ16・50エポック（数字は変えられる）
+#   b16e50_clip  : 上に勾配クリッピングを足す
 #
 # 条件の名前: config の yolox_tiny_heridal_<条件>.py と、変形データの data_ann/HERIDAL_<条件> に対応する
-# 再実行    : 終わった学習・評価は飛ばす（base の 2-05 は run_heridal_reseed.sh の結果をそのまま使う）
+# 再実行    : 終わった学習・評価は飛ばす（val で学習した後に test を付けて実行すると、test の評価だけ行う）
 # ===========================================================================
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
-  echo '使い方: bash run_heridal_seeds.sh <base|clip> "<条件 ...>" "<シード ...>"' >&2
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+  echo '使い方: bash run_heridal_seeds.sh <base|clip|b16e50など> "<条件 ...>" "<シード ...>" [test|val]' >&2
   exit 1
 fi
 SETTING=$1
 read -r -a CONDS <<< "$2"
 read -r -a SEEDS <<< "$3"
+EVAL_ON=${4:-test}       # 変更: 省略時は今までどおり test の評価まで行う
+if [[ $EVAL_ON != test && $EVAL_ON != val ]]; then
+  echo "エラー: 4番目の引数は test か val にしてください: $EVAL_ON" >&2
+  exit 1
+fi
 
 # ---- 設定 -----------------------------------------------------------------
-EPOCH=50                 # 評価に使うエポック（全条件で同じ。val や test の値では選ばない）
 SCORE_THR=0.01           # 評価に使う検出のスコアの下限（今までと同じ）
 CLIP_NORM=35             # clip のときの勾配の大きさの上限（mmdet の他の config でよく使われる値）
 
@@ -36,15 +47,52 @@ PROJ=projects/Edge_poisson_asap
 ROOT=work_dirs/yolox_tiny_heridal
 SUMMARY_DIR=$ROOT/seeds_summary
 SUMMARY=$SUMMARY_DIR/summary_${SETTING}.log
+SUMMARIZER=$PROJ/tools/scripts/summarize_heridal_seeds.py   # 変更: まとめの表を作るコード
 
-TRAIN_OPTS=()            # 学習の設定ごとに足す引数
-case $SETTING in
-  base) TAG="" ;;
-  clip) TAG="_clip"
-        # 足すと、学習ログに更新前の勾配の大きさ（grad_norm）も出る
-        TRAIN_OPTS=(optim_wrapper.clip_grad.max_norm="$CLIP_NORM" optim_wrapper.clip_grad.norm_type=2) ;;
-  *) echo "エラー: 設定は base か clip にしてください: $SETTING" >&2; exit 1 ;;
-esac
+BATCH=8                  # config の値（b<バッチ>e<エポック> のときだけ下で変わる）
+EPOCH=50                 # 学習するエポック数。評価もこのエポックで行う（val や test の値では選ばない）
+TRAIN_OPTS=()            # 学習の設定ごとに足す引数（config の上書き）
+
+# 変更: バッチとエポック数に合わせて config を上書きする引数を作る
+set_schedule_opts() {
+  WARMUP=$(( EPOCH * 3 / 50 ))        # ウォームアップの割合を config（50エポック中3）とそろえる
+  if (( WARMUP < 1 )); then WARMUP=1; fi
+  # ログを出す間隔。今までの「バッチ8で50回ごと」と同じ枚数ごとにする（1エポックの損失の点数をそろえるため）
+  local log_interval=$(( 50 * 8 / BATCH ))
+  if (( log_interval < 1 )); then log_interval=1; fi
+  TRAIN_OPTS=(
+    train_dataloader.batch_size="$BATCH"      # 学習率は auto_scale_lr がこの値に比例させる（16なら0.0025）
+    train_cfg.max_epochs="$EPOCH"
+    param_scheduler.0.end="$WARMUP"           # 0番目 = ウォームアップ
+    param_scheduler.1.begin="$WARMUP"         # 1番目 = cos型で下げる部分。最後のエポックで最小になる
+    param_scheduler.1.end="$EPOCH"
+    param_scheduler.1.T_max="$(( EPOCH - WARMUP ))"
+    default_hooks.logger.interval="$log_interval"
+    log_processor.window_size="$log_interval" # ログの損失を平均する回数
+  )
+}
+
+# 変更: 設定の名前を読み取る。TAG は保存先の名前に付ける印（base は印なし、clip は _clip）
+if [[ $SETTING == base ]]; then
+  TAG=""
+elif [[ $SETTING == clip ]]; then
+  TAG="_clip"
+elif [[ $SETTING =~ ^b([1-9][0-9]*)e([1-9][0-9]*)(_clip)?$ ]]; then
+  TAG="_$SETTING"
+  BATCH=${BASH_REMATCH[1]}
+  EPOCH=${BASH_REMATCH[2]}
+  if (( EPOCH % 10 != 0 )); then      # val の評価が10エポックごとなので、最後のエポックの値が出るようにする
+    echo "エラー: エポック数は10の倍数にしてください: $EPOCH" >&2; exit 1
+  fi
+  set_schedule_opts
+else
+  echo "エラー: 設定は base、clip、b16e50、b16e50_clip のような形にしてください: $SETTING" >&2
+  exit 1
+fi
+if [[ $TAG == *_clip ]]; then
+  # 足すと、学習ログに更新前の勾配の大きさ（grad_norm）も出る
+  TRAIN_OPTS+=(optim_wrapper.clip_grad.max_norm="$CLIP_NORM" optim_wrapper.clip_grad.norm_type=2)
+fi
 
 # 名前の決め方を1か所にまとめる（引数: 条件 [シード]）
 config_of()    { echo "$PROJ/configs/yolox_tiny_heridal_$1.py"; }
@@ -57,12 +105,18 @@ if [[ ! -f tools/train.py || ! -d $PROJ ]]; then
   echo "エラー: workspace（tools/train.py がある場所）で実行してください" >&2
   exit 1
 fi
+[[ -f $SUMMARIZER ]] || { echo "エラー: まとめ用のコードがありません: $SUMMARIZER" >&2; exit 1; }
 for c in "${CONDS[@]}"; do
   [[ -f $(config_of "$c") ]] || { echo "エラー: config がありません: $(config_of "$c")" >&2; exit 1; }
   [[ $c == uniform ]] && continue      # 一様縮小は変形データを使わない
   for s in train val test; do
     [[ -f $(data_of "$c")/$s/annotations.json ]] || {
       echo "エラー: 変形データがありません: $(data_of "$c")/$s/annotations.json" >&2; exit 1; }
+  done
+  # 変更: 検出結果を元座標に戻すための逆写像があるか（ないと、学習の途中の val で止まる）
+  for s in val test; do
+    [[ -d $(data_of "$c")/$s/meshes ]] || {
+      echo "エラー: 逆写像がありません: $(data_of "$c")/$s/meshes" >&2; exit 1; }
   done
   # config が別の変形データを指していないか（取り違えの防止）
   grep -q "$(data_of "$c")/" "$(config_of "$c")" || {
@@ -84,7 +138,7 @@ train_one() {   # 引数: 条件 シード
   local resume=()
   if [[ -f $dir/last_checkpoint ]]; then resume=(--resume); fi   # 途中で止まった場合だけ再開
 
-  echo "[学習] $1 設定$SETTING シード$2 開始: $(date '+%F %T')"
+  echo "[学習] $1 設定$SETTING（バッチ$BATCH・${EPOCH}エポック）シード$2 開始: $(date '+%F %T')"
   python tools/train.py "$(config_of "$1")" \
     --auto-scale-lr \
     --work-dir "$dir" \
@@ -133,70 +187,7 @@ eval_deformed() {   # 引数: 条件 シード
 # ---- まとめ ----------------------------------------------------------------
 # 今回の引数だけでなく、同じ設定で終わっている条件・シードをすべて表にする
 write_summary() {
-  python - "$ROOT" "$TAG" "$SETTING" <<'PY'
-import re, statistics as st, sys, time
-from collections import defaultdict
-from pathlib import Path
-
-root, tag, setting = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
-COLS = ["val mAP", "mAP", "mAP_50", "mAP_75", "mAP_m", "変形mAP", "変形75", "損失", "跳ね上がり"]
-
-
-def read(path):
-    return path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-
-
-def one_run(train_dir, eval_dir):
-    """1回の学習の値をまとめる（読めない項目は None）"""
-    r = dict.fromkeys(COLS)
-    text = read(train_dir / "train.log")
-    val = re.findall(r"Epoch\(val\) \[50\].*?coco/bbox_mAP: ([\d.]+)", text)
-    if val:
-        r["val mAP"] = float(val[-1])
-    # エポックごとの平均の損失。跳ね上がりは、ウォームアップ（3エポック）の後で前のエポックより増えた量の最大
-    per = defaultdict(list)
-    for ep, v in re.findall(r"Epoch\(train\)\s+\[(\d+)\].*?\sloss: ([\d.]+)", text):
-        per[int(ep)].append(float(v))
-    loss = {ep: st.mean(v) for ep, v in per.items()}
-    if 50 in loss:
-        r["損失"] = loss[50]
-        r["跳ね上がり"] = max([loss[e] - loss[e - 1] for e in loss if e > 4 and e - 1 in loss] + [0.0])
-    hit = re.findall(r"bbox_mAP_copypaste:\s*([-\d. ]+)", read(eval_dir / "eval.log"))
-    if hit:   # 並びは mAP, 50, 75, s, m, l。small と large は test に5個ずつしかないので載せない
-        v = [float(x) for x in hit[-1].split()]
-        r.update({"mAP": v[0], "mAP_50": v[1], "mAP_75": v[2], "mAP_m": v[4]})
-    hit = re.findall(r"^bbox（非一様縮小後の座標.*$", read(eval_dir / "deformed_eval/eval_orig_sizes.log"), re.M)
-    if hit:
-        f = dict(re.findall(r"(mAP\w*) (-?[\d.]+)", hit[-1]))
-        r["変形mAP"], r["変形75"] = float(f["mAP"]), float(f["mAP_75"])
-    return r
-
-
-# フォルダ名 <条件><設定の印>_trainseed<シード> から条件とシードを取り出す
-runs = defaultdict(dict)
-for d in root.glob("*_trainseed*"):
-    if d.name.startswith("eval_") or not (d / "epoch_50.pth").is_file():
-        continue
-    name, seed = d.name.rsplit("_trainseed", 1)
-    if name.endswith("_clip") != (tag == "_clip"):
-        continue
-    cond = name[:-len(tag)] if tag else name
-    runs[cond][int(seed)] = one_run(d, root / f"eval_{d.name}")
-
-print("作成:", time.strftime("%F %T"), "/ 学習の設定:", setting)
-print("値は50エポック目。val mAP 以外の mAP は test。「変形」は変形後座標での評価")
-print("損失 = 50エポック目の学習の損失、跳ね上がり = 損失が前のエポックより増えた量の最大（4エポック目以降）")
-for cond in sorted(runs):
-    print(f"\n######## {cond}（{len(runs[cond])}回） ########")
-    print("シード | " + " | ".join(COLS))
-    rows = runs[cond]
-    fmt = lambda x: "-" if x is None else f"{x:.3f}"
-    for s in sorted(rows):
-        print(f"{s} | " + " | ".join(fmt(rows[s][c]) for c in COLS))
-    values = {c: [r[c] for r in rows.values() if r[c] is not None] for c in COLS}
-    print("平均 | " + " | ".join(fmt(st.mean(values[c]) if values[c] else None) for c in COLS))
-    print("標準偏差 | " + " | ".join(fmt(st.stdev(values[c]) if len(values[c]) > 1 else None) for c in COLS))
-PY
+  python "$SUMMARIZER" --root "$ROOT" --tag "$TAG" --setting "$SETTING" --epoch "$EPOCH"
 }
 
 # ---- 本体 ------------------------------------------------------------------
@@ -204,9 +195,11 @@ PY
 for s in "${SEEDS[@]}"; do
   for c in "${CONDS[@]}"; do
     train_one "$c" "$s"
-    eval_orig "$c" "$s"
-    eval_deformed "$c" "$s"
-    write_summary > "$SUMMARY"      # 1条件終わるたびに更新する
+    if [[ $EVAL_ON == test ]]; then   # 変更: val のときは test を評価しない
+      eval_orig "$c" "$s"
+      eval_deformed "$c" "$s"
+    fi
+    write_summary > "$SUMMARY"        # 1条件終わるたびに更新する
   done
 done
 
