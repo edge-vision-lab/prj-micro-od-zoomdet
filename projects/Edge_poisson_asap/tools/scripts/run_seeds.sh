@@ -8,7 +8,7 @@
 # 使い方（workspace で）:
 #   bash projects/Edge_poisson_asap/tools/scripts/run_seeds.sh \
 #       <データセット> <設定> "<条件 ...>" "<シード ...>" [eval|train]
-#   例) bash .../run_seeds.sh sds base "uniform poisson_asap_2-05_cgp_isl2_s42" "1 2 3"
+#   例) bash .../run_seeds.sh sds b8e30 "uniform poisson_asap_2-05_cgp_isl2_s42" "1 2 3"
 #       bash .../run_seeds.sh heridal b16e50 "uniform poisson_asap_2-05_map1" "1 2 3"
 #
 # 設定:
@@ -61,7 +61,7 @@ TRAIN_OPTS=()            # 学習の設定ごとに足す引数（config の上�
 
 # バッチとエポック数に合わせて config を上書きする引数を作る
 set_schedule_opts() {
-  WARMUP=$(( EPOCH * 3 / 50 ))        # ウォームアップの割合を config（50エポック中3）とそろえる
+  WARMUP=$(( (EPOCH * 3 + 25) / 50 )) # ウォームアップの割合を config（50エポック中3）とそろえる（四捨五入。30なら2）
   if (( WARMUP < 1 )); then WARMUP=1; fi
   # ログを出す間隔。今までの「バッチ8で50回ごと」と同じ枚数ごとにする（1エポックの損失の点数をそろえるため）
   local log_interval=$(( 50 * 8 / BATCH ))

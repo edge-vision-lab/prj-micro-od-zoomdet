@@ -38,8 +38,8 @@ def one_run(train_dir, eval_dir, epoch):
     r["val mAP"] = val.get(epoch)
     if epoch in loss:
         r["損失"] = loss[epoch]
-        # ウォームアップ（全体の 3/50）が終わった後で、損失が前のエポックより増えた量の最大
-        first = max(1, epoch * 3 // 50) + 1
+        # ウォームアップ（全体の 3/50 を四捨五入。run_seeds.sh と同じ）が終わった後で、損失が前のエポックより増えた量の最大
+        first = max(1, (epoch * 3 + 25) // 50) + 1
         r["跳ね上がり"] = max([loss[e] - loss[e - 1] for e in loss if e > first and e - 1 in loss] + [0.0])
     hit = re.findall(r"bbox_mAP_copypaste:\s*([-\d. ]+)", read(eval_dir / "eval.log"))
     if hit:   # 並びは mAP, 50, 75, s, m, l
